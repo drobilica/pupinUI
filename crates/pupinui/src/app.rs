@@ -710,7 +710,7 @@ impl App {
     }
 
     fn prompt(&self) -> Option<&adb::Prompt> {
-        if self.in_app || self.counting() || self.stopping() {
+        if self.in_app || self.counting() || self.stopping() || self.top() == Screen::Locked {
             return None;
         }
         self.prompts.front()
@@ -1181,6 +1181,7 @@ impl App {
                 self.shot = true;
                 return;
             }
+            Key::Lock if self.counting() || self.stopping() => return,
             Key::Lock => {
                 if self.top() == Screen::Locked {
                     self.pop();
@@ -2361,6 +2362,20 @@ mod tests {
         assert_eq!(t.app.top(), Screen::Locked, "holding Tab locks from anywhere");
         t.app.key(Key::Lock, t0);
         assert!(matches!(t.app.top(), Screen::Settings { .. }), "and unlocks back to where it was");
+    }
+
+    #[test]
+    fn lock_does_not_cover_the_low_battery_countdown() {
+        let mut t = setup("lockcount", &[]);
+        let t0 = t.t0;
+        t.app.key(Key::Lock, t0);
+        set_battery(&t, 2, "Discharging", None);
+        t.app.battery_check(t0);
+        t.app.tick(t0 + CRITICAL_CONFIRM);
+        assert!(t.app.counting());
+        t.app.key(Key::Lock, t0 + CRITICAL_CONFIRM);
+        assert!(t.app.counting(), "Tab neither hides nor stalls the countdown");
+        assert!(matches!(t.app.top(), Screen::Countdown { .. }));
     }
 
     #[test]
