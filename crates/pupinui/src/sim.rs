@@ -39,7 +39,8 @@ pub fn run() -> Result<(), String> {
         bluetooth: Some(Box::new(bluetooth)),
         leds: Some(fake_leds()),
         selftest: Some(Box::new(crate::selftest::find())),
-        selftest_file: Some(crate::selftest::results_path()),
+        selftest_file: crate::selftest::results_path(),
+        key_positions: false,
         wake: crate::jobs::no_wake(),
     };
     let mut app = App::new(config, now);

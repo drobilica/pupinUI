@@ -270,6 +270,8 @@ pub struct App {
     pub shot: bool,
     st: Option<selftest::Run>,
     st_jobs: Option<Worker<crate::selftest::Ask, crate::selftest::Reply>>,
+    key_positions: bool,
+    st_run: u32,
     st_player: bool,
     st_file: Option<PathBuf>,
 }
@@ -292,6 +294,8 @@ pub struct Config {
     /// The self-test's sound and IR, and where its results go.
     pub selftest: Option<Box<dyn crate::selftest::Hw>>,
     pub selftest_file: Option<PathBuf>,
+    /// The built-in keyboard reports matrix positions; typed keys then light nothing in the self-test.
+    pub key_positions: bool,
     /// Wakes the main loop when a background command finishes.
     pub wake: Wake,
 }
@@ -373,6 +377,8 @@ impl App {
             st_player: cfg.selftest.as_ref().is_some_and(|h| h.can_play()),
             st_jobs: cfg.selftest.map(|h| crate::selftest::worker(h, cfg.wake.clone())),
             st_file: cfg.selftest_file,
+            key_positions: cfg.key_positions,
+            st_run: 0,
         };
         app.refresh_all(now);
         app.adb_refresh(false);
@@ -2287,6 +2293,7 @@ mod tests {
             leds: None,
             selftest: None,
             selftest_file: Some(root.join("state/selftest.txt")),
+            key_positions: false,
             wake: crate::jobs::no_wake(),
         };
         T { app: App::new(cfg, t0), probe, root, t0 }
@@ -3736,6 +3743,32 @@ mod tests {
 
     fn result_lines(t: &T) -> Vec<String> {
         std::fs::read_to_string(t.root.join("state/selftest.txt")).unwrap().lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_reply_from_an_earlier_self_test_run_is_ignored() {
+        let (mut t, _) = with_selftest("strun");
+        let now = t.t0;
+        start_selftest(&mut t, now);
+        t.app.st.as_mut().unwrap().phase = Phase::Ir;
+        let run = t.app.st_run;
+        t.app.st_reply(st::Reply::Ir(run - 1, st::pass("old")), now);
+        assert_eq!(phase(&t), Some(Phase::Ir));
+        t.app.st_reply(st::Reply::Ir(run, st::pass("new")), now);
+        assert!(matches!(phase(&t), Some(Phase::Done(_))));
+    }
+
+    #[test]
+    fn with_key_positions_only_positions_light_the_picture() {
+        let (mut t, _) = with_selftest("stpos");
+        t.app.key_positions = true;
+        let now = t.t0;
+        start_selftest(&mut t, now);
+        t.app.st.as_mut().unwrap().phase = Phase::Keys;
+        t.app.key(Key::Char('q'), now);
+        assert!(screen_text(&t.app).contains("Keys 0/46"), "{}", screen_text(&t.app));
+        t.app.scan(0x42, now);
+        assert!(screen_text(&t.app).contains("Keys 1/46"), "{}", screen_text(&t.app));
     }
 
     #[test]

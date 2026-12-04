@@ -40,6 +40,7 @@ pub(super) struct Run {
 
 impl App {
     pub(super) fn st_open(&mut self) {
+        self.st_run = self.st_run.wrapping_add(1);
         self.st = Some(Run { phase: Phase::Intro, results: vec![None; st::STEPS.len()], keys: KeyTest::default(), playing: false, play_err: None });
         self.help = false;
         self.stack.push(Screen::SelfTest);
@@ -89,7 +90,7 @@ impl App {
             return self.st_keys_done(c, now);
         }
         self.last_esc = (k == Key::Esc).then_some(now);
-        if let Some(r) = &mut self.st {
+        if let Some(r) = self.st.as_mut().filter(|_| !self.key_positions) {
             r.keys.key(k);
         }
         self.st_keys_check(now);
@@ -127,7 +128,7 @@ impl App {
         if let Some(w) = &mut self.st_jobs {
             r.playing = true;
             r.play_err = None;
-            w.send(Ask::Tone);
+            w.send(Ask::Tone(self.st_run));
         }
         self.dirty = true;
     }
@@ -147,7 +148,7 @@ impl App {
     fn st_ir(&mut self, now: Instant) {
         match &mut self.st_jobs {
             Some(w) => {
-                w.send(Ask::Ir);
+                w.send(Ask::Ir(self.st_run));
                 self.set_phase(Phase::Ir);
             }
             None => {
@@ -160,17 +161,18 @@ impl App {
     pub(super) fn st_reply(&mut self, r: Reply, now: Instant) {
         self.dirty = true;
         match r {
-            Reply::Tone(res) => {
+            Reply::Tone(run, _) | Reply::Ir(run, _) if run != self.st_run => {}
+            Reply::Tone(_, res) => {
                 if let Some(run) = &mut self.st {
                     run.playing = false;
                     run.play_err = res.err();
                 }
             }
-            Reply::Ir(c) if self.st_phase() == Some(Phase::Ir) => {
+            Reply::Ir(_, c) if self.st_phase() == Some(Phase::Ir) => {
                 self.set_result(st::IR, c);
                 self.st_finish(now);
             }
-            Reply::Ir(_) => {}
+            Reply::Ir(..) => {}
         }
     }
 

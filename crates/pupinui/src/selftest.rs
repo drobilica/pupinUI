@@ -400,32 +400,33 @@ impl Hw for Real {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ask {
-    Tone,
-    Ir,
+    Tone(u32),
+    Ir(u32),
 }
 
 #[derive(Debug)]
 pub enum Reply {
-    Tone(Result<(), String>),
-    Ir(Check),
+    Tone(u32, Result<(), String>),
+    Ir(u32, Check),
 }
 
 pub fn worker(hw: Box<dyn Hw>, wake: Wake) -> Worker<Ask, Reply> {
     Worker::start(wake, move |ask: Ask, post: &dyn Fn(Reply)| {
         post(match ask {
-            Ask::Tone => Reply::Tone(hw.tone().map_err(|e| e.to_string())),
-            Ask::Ir => Reply::Ir(hw.ir()),
+            Ask::Tone(run) => Reply::Tone(run, hw.tone().map_err(|e| e.to_string())),
+            Ask::Ir(run) => Reply::Ir(run, hw.ir()),
         })
     })
 }
 
 /// `$XDG_STATE_HOME/pupinui/selftest.txt`, else under `~/.local/state`.
-pub fn results_path() -> PathBuf {
-    let dir = match std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
-        Some(d) => PathBuf::from(d),
-        None => PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into())).join(".local/state"),
+pub fn results_path() -> Option<PathBuf> {
+    let abs = |v: std::ffi::OsString| Some(PathBuf::from(v)).filter(|p| p.is_absolute());
+    let dir = match std::env::var_os("XDG_STATE_HOME").and_then(abs) {
+        Some(d) => d,
+        None => std::env::var_os("HOME").and_then(abs)?.join(".local/state"),
     };
-    dir.join("pupinui/selftest.txt")
+    Some(dir.join("pupinui/selftest.txt"))
 }
 
 /// A `time` line, then one line per step: id, outcome, detail.
