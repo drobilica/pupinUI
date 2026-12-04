@@ -123,8 +123,8 @@ address, and lists the networks nearby (*Scan*, key 6, looks again). Enter conne
 and open networks at once, others after typing the password (every key types, numbers too;
 Esc cancels). *Forget* deletes a saved network after a confirmation. It runs `nmcli -t`
 (`radio wifi`, `device`, `device wifi list`, `connection show`, `device wifi connect`,
-`connection up`, `connection delete`); a change polkit refuses is tried once more through
-`sudo -n nmcli`. Without `nmcli` the page says *not available*. `$PUPINUI_NMCLI` overrides
+`connection up`, `connection delete`) as the user, so polkit must allow it the
+NetworkManager actions. Without `nmcli` the page says *not available*. `$PUPINUI_NMCLI` overrides
 the command; the simulator uses `samples/fake-nmcli`.
 
 ## Bluetooth

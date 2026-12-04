@@ -147,22 +147,13 @@ pub fn find() -> Option<Nmcli> {
 
 pub struct Nmcli(pub Tool);
 
-fn denied(e: &io::Error) -> bool {
-    let s = e.to_string().to_ascii_lowercase();
-    s.contains("not authorized") || s.contains("insufficient privileges") || s.contains("permission denied")
-}
-
 impl Nmcli {
     fn run(&self, args: &[&str], wait: Duration) -> io::Result<String> {
         self.0.run(args, wait)
     }
 
-    /// Changes go through `sudo -n` when polkit refuses them.
     fn change(&self, args: &[&str], wait: Duration) -> io::Result<()> {
-        match self.0.run(args, wait) {
-            Err(e) if denied(&e) => self.0.sudo().run(args, wait).map(drop).map_err(|_| e),
-            r => r.map(drop),
-        }
+        self.0.run(args, wait).map(drop)
     }
 
     fn device(&self) -> io::Result<(String, String)> {
