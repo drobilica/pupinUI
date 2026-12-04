@@ -6,11 +6,10 @@ glance.
 
 Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 
-> **Status:** phase A works on the device: the home screen (Grid and Carousel), Settings
-> (Display, Battery, Power, About, Developer with USB debugging), launching apps,
-> screen-off and low battery. Settings → Updates, Sound, Wi-Fi and Bluetooth are done but
-> not yet tried on the device. The Terminal works on a desktop host, not yet tried on
-> the device.
+> **Status:** 0.4.1: Home, Settings (Display, Battery, Power, Ports, Reset, Wi-Fi,
+> Bluetooth, Sound, Updates, Developer, About with a self-test), Terminal, lock, Wi-Fi
+> idle-off. Open: "Erase everything", the Cap check. The full hardware check waits for the
+> clean reflash ([pupinOS plan](https://github.com/drobilica/pupinOS/blob/main/docs/plan.md#roadmap)).
 
 ## Design
 
@@ -32,8 +31,8 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 | Part | What it does |
 |---|---|
 | Launcher | lists installed apps, starts one, hands it the screen and keyboard, takes them back when it exits |
-| Settings | Wi-Fi, Bluetooth (including headphones), brightness, screen-off timer, sound, battery, date/time/locale, Updates, About, USB debugging, power off and reboot |
-| Terminal | a 40x10 shell on the device keyboard |
+| Settings | Wi-Fi, Bluetooth (including headphones), brightness, screen-off timer, Wi-Fi off after idle, sound, battery, Ext/Grove 5V (off at boot), Updates, About with a self-test, USB debugging, reset settings, power off and reboot |
+| Terminal | a 40x9 shell on the device keyboard |
 
 Settings talks to NetworkManager, BlueZ and PipeWire through `nmcli`, `bluetoothctl` and
 `wpctl`; Updates uses apt.
@@ -41,7 +40,7 @@ Settings talks to NetworkManager, BlueZ and PipeWire through `nmcli`, `bluetooth
 ## Later
 
 - **App installer** (v1.1): install, update and remove apps from the pupinOS apt
-  repository, built for speed.
+  repository and M5's CardputerZero Hub (labelled third-party), built for speed.
 
 ## Home
 
@@ -256,8 +255,8 @@ echo "18°C 54%" > "$PUPINUI_STATUS_DIR/.weather.tmp" && mv "$PUPINUI_STATUS_DIR
 
 `~/.config/pupinui/settings.txt` (or `$XDG_CONFIG_HOME/pupinui`, or `$PUPINUI_CONFIG`),
 one `key: value` per line: `theme`, `home` (`grid`/`carousel`), `brightness` (%),
-`screen_off` (seconds, 0 = never), `order`, `bridge` (`on`/`off`). `key_clicks` and
-`wifi_idle` are kept for later.
+`screen_off` (seconds, 0 = never), `wifi_idle` (seconds after the screen goes off until
+Wi-Fi turns off, 0 = never), `order`, `bridge` (`on`/`off`). `key_clicks` is unused.
 
 ## Building
 
@@ -277,8 +276,10 @@ aarch64-unknown-linux-musl`:
 
 ```sh
 cargo build --release --target aarch64-unknown-linux-musl --no-default-features -p pupinui
-PUPINUI_HOST=user@device ./deploy.sh    # build and install to /usr/local/bin
+PUPINUI_HOST=user@device ./deploy.sh    # build and copy to the device
 ```
+
+`deploy.sh` installs to `/usr/local/bin`; the pupinOS service runs `/usr/bin/pupinui`.
 
 On the device it runs as the normal login user (`pupinui device`), with access to the
 framebuffer, input and backlight.
