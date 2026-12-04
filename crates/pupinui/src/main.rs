@@ -12,6 +12,7 @@ mod home;
 mod jobs;
 mod probes;
 mod registry;
+mod selftest;
 mod settings;
 #[cfg(feature = "sim")]
 mod sim;

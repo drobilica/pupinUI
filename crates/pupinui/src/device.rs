@@ -202,6 +202,8 @@ pub fn run() -> io::Result<()> {
             wifi: crate::wifi::find().map(|t| Box::new(t) as Box<dyn crate::wifi::Backend>),
             bluetooth: crate::bluetooth::find().map(|t| Box::new(t) as Box<dyn crate::bluetooth::Backend>),
             leds: Some("/sys/class/leds".into()),
+            selftest: Some(Box::new(crate::selftest::find())),
+            selftest_file: Some(crate::selftest::results_path()),
             wake: wake.clone(),
         },
         now,
@@ -347,6 +349,9 @@ pub fn run() -> io::Result<()> {
                         kb.cancel_repeat();
                     }
                 }
+            }
+            for s in kb.take_scans() {
+                app.scan(s, now);
             }
         }
         if ready(3)

@@ -327,3 +327,47 @@ pub fn bt_failed(e: &dyn std::fmt::Display) -> String {
     format!("Bluetooth: {e}")
 }
 pub const BT_CODE_HERE: &str = "it needs a code typed here, not supported";
+
+pub const SELF_TEST: &str = "Self-test";
+pub const START: &str = "Start";
+pub const PASS: &str = "Pass";
+pub const FAIL: &str = "Fail";
+pub const AGAIN: &str = "Again";
+pub const YES: &str = "Yes";
+pub const NO: &str = "No";
+pub const SKIP: &str = "Skip";
+pub const ST_INTRO: &str = "Check the hardware, step by step.";
+pub const ST_INTRO_BODY: [&str; 4] = ["Screen, keys, battery, sound, IR,", "Wi-Fi, Bluetooth and the Cap. Esc", "stops. Results are saved in", "~/.local/state/pupinui/selftest.txt"];
+pub const ST_SCREEN_ASK: &str = "Did each colour fill the screen?";
+pub const ST_SCREEN_BODY: [&str; 2] = ["Red, green, blue and white, evenly,", "with no dead or stuck pixels."];
+pub const ST_KEYS_HINT: &str = "Press every key. Esc twice: give up";
+pub const ST_SOUND_ASK: &str = "Did you hear a tone?";
+pub const ST_PLAYING: &str = "Playing a tone on the speaker…";
+pub const ST_PLAYED: &str = "A short tone played on the speaker.";
+pub const ST_IR_TITLE: &str = "IR: send a code and listen for it.";
+pub const ST_IR_BODY: [&str; 3] = ["Hold a hand or white card 2-5 cm", "over the IR window, then Start.", "The receiver faces another way."];
+pub const ST_CHECKING: &str = "Checking IR…";
+pub const ST_STOPPED: &str = "stopped";
+pub const ST_SKIPPED: &str = "skipped by the user";
+pub const ST_NO_PLAYER: &str = "pw-play is not installed";
+pub const ST_NO_HW: &str = "not available here";
+
+pub fn st_keys(n: usize, total: usize) -> String {
+    format!("Keys {n}/{total}")
+}
+
+pub fn st_saved(path: &std::path::Path) -> String {
+    format!("Saved {}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+}
+
+pub fn st_save_failed(e: &dyn std::fmt::Display) -> String {
+    format!("Self-test not saved: {e}")
+}
+
+pub fn st_play_failed(e: &str) -> String {
+    format!("Could not play: {e}")
+}
+
+pub fn st_volume(pct: u8, muted: bool) -> String {
+    if muted { format!("volume {pct}%, muted") } else { format!("volume {pct}%") }
+}

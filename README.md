@@ -160,6 +160,27 @@ disconnects a connected one. *Forget* removes a pairing after a confirmation. It
 available*. `$PUPINUI_BLUETOOTHCTL` overrides the command; the simulator uses
 `samples/fake-bluetoothctl`.
 
+## Self-test
+
+*Settings → About → Self-test* (Enter) checks the hardware; nothing runs until it is
+started. Esc stops it; the steps not done count as skipped.
+
+1. **Screen:** red, green, blue and white fill the panel; then *Pass* or *Fail*.
+2. **Keys:** a picture of the built-in keyboard; each key lights once pressed (by its
+   matrix position, so Shift, Fn, Sym, Ctrl and Alt count too). All 46 pass; Esc twice gives up.
+3. **Battery:** the gauge reports a level, a known state, and a sane voltage and temperature.
+4. **Sound:** `pw-play` plays a short tone (no stream stays open); *Yes* or *No*.
+5. **IR:** `ir-ctl` sends an NEC code on the transmitter while the receiver is read; it
+   passes when the 9 ms leader comes back. The two face apart: on the test device 1 run in
+   6 saw the frame, the others a single stray pulse.
+6. **Wi-Fi/BT:** both adapters present, and their state.
+7. **Cap:** skipped. Its I2C address is not known, so no bus is scanned; the line says
+   whether `/dev/i2c-*` is open to the user.
+
+The results show as a list (the selected step's detail below it) and go to
+`~/.local/state/pupinui/selftest.txt` (`$XDG_STATE_HOME`): a `time` line, then
+`<step> pass|fail|skipped <detail>` per step.
+
 ## USB debugging
 
 On pupinOS, *Settings → Developer* turns adbd on and off (off by default; the state lives

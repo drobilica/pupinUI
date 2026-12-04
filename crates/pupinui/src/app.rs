@@ -25,6 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+mod selftest;
 mod terminal;
 
 pub const DIM_PCT: u8 = 20;
@@ -112,6 +113,7 @@ enum Screen {
     Stopping { power: Power, since: Instant },
     Locked,
     Terminal,
+    SelfTest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -266,6 +268,10 @@ pub struct App {
     pub power: Option<Power>,
     /// Save the frame just drawn as a screenshot.
     pub shot: bool,
+    st: Option<selftest::Run>,
+    st_jobs: Option<Worker<crate::selftest::Ask, crate::selftest::Reply>>,
+    st_player: bool,
+    st_file: Option<PathBuf>,
 }
 
 pub struct Config {
@@ -283,6 +289,9 @@ pub struct Config {
     pub bluetooth: Option<Box<dyn bluetooth::Backend>>,
     /// The LED class folder holding the 5 V output switches.
     pub leds: Option<PathBuf>,
+    /// The self-test's sound and IR, and where its results go.
+    pub selftest: Option<Box<dyn crate::selftest::Hw>>,
+    pub selftest_file: Option<PathBuf>,
     /// Wakes the main loop when a background command finishes.
     pub wake: Wake,
 }
@@ -360,6 +369,10 @@ impl App {
             launch: None,
             power: None,
             shot: false,
+            st: None,
+            st_player: cfg.selftest.as_ref().is_some_and(|h| h.can_play()),
+            st_jobs: cfg.selftest.map(|h| crate::selftest::worker(h, cfg.wake.clone())),
+            st_file: cfg.selftest_file,
         };
         app.refresh_all(now);
         app.adb_refresh(false);
@@ -627,11 +640,14 @@ impl App {
             self.wlan_doing = None;
             self.dirty = true;
         }
+        for r in self.st_jobs.as_mut().map(Worker::take).unwrap_or_default() {
+            self.st_reply(r, now);
+        }
     }
 
     #[cfg(test)]
     fn jobs_busy(&self) -> bool {
-        self.sound.as_ref().is_some_and(Worker::busy) || self.wlan_jobs.as_ref().is_some_and(Worker::busy) || self.blue_jobs.as_ref().is_some_and(Worker::busy)
+        self.sound.as_ref().is_some_and(Worker::busy) || self.wlan_jobs.as_ref().is_some_and(Worker::busy) || self.blue_jobs.as_ref().is_some_and(Worker::busy) || self.st_jobs.as_ref().is_some_and(Worker::busy)
     }
 
     fn upd_page_open(&self) -> bool {
@@ -1250,13 +1266,16 @@ impl App {
     /// A held key repeating: acts like the key but does not keep the screen awake, and does
     /// nothing while it is dim or off.
     pub fn key_repeat(&mut self, k: Key, now: Instant) {
-        if self.light == Light::On && self.top() != Screen::Locked {
+        if self.light == Light::On && self.top() != Screen::Locked && !self.st_keys_up() {
             self.handle(k, now);
         }
     }
 
     fn handle(&mut self, k: Key, now: Instant) {
         self.dirty = true;
+        if self.st_keys_up() && self.prompt().is_none() {
+            return self.st_key(k, now);
+        }
         match k {
             Key::BrightnessUp | Key::BrightnessDown => {
                 let step = settings::BRIGHTNESS_STEP;
@@ -1380,6 +1399,7 @@ impl App {
             }
             Screen::Page { page: Page::WifiPassword, .. } => self.password_key(k, now),
             Screen::Page { page, sel } => self.page_key(page, sel, k.letter_arrows(), now),
+            Screen::SelfTest => self.st_key(k.letter_arrows(), now),
             Screen::Countdown { .. } | Screen::Stopping { .. } | Screen::Locked | Screen::Terminal => {}
         }
     }
@@ -1459,6 +1479,9 @@ impl App {
     }
 
     fn page_key(&mut self, page: Page, sel: usize, k: Key, now: Instant) {
+        if page == Page::About && matches!(k, Key::Enter | Key::Right) {
+            return self.st_open();
+        }
         if page == Page::WifiForget || page == Page::BtForget {
             match k {
                 Key::Enter | Key::Right => {
@@ -1632,6 +1655,8 @@ impl App {
             Screen::Page { page: Page::Power, sel: 0 } => vec![BACK, soft(text::LOCK, Key::Enter)],
             Screen::Page { page: Page::Power, sel } => vec![BACK, danger(POWER_ROWS[sel.min(POWER_ROWS.len() - 1)], Key::Enter)],
             Screen::Page { page: Page::Ports, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
+            Screen::Page { page: Page::About, .. } => vec![BACK, soft(text::SELF_TEST, Key::Enter)],
+            Screen::SelfTest => self.st_softkeys(),
             Screen::Page { page: Page::Developer, sel } => vec![BACK, soft(if sel == 0 { text::CHANGE } else { text::OPEN }, Key::Enter)],
             Screen::Page { page: Page::Updates, sel } => match self.upd_actions().get(sel).map(|a| a.2) {
                 Some(UpdAction::Check) => vec![BACK, soft(text::CHECK, Key::Enter)],
@@ -1688,6 +1713,7 @@ impl App {
                 Screen::Countdown { until } => self.draw_countdown(c, th, until),
                 Screen::Locked => self.draw_locked(c, th),
                 Screen::Terminal => {}
+                Screen::SelfTest => self.draw_selftest(c, th),
                 Screen::Stopping { power: p, .. } => {
                     self.bar(c, &[text::POWER]);
                     ui::center_line(c, IN_Y + IN_H / 2 - CELL_H / 2, if p == Power::Off { text::POWERING_OFF } else { text::REBOOTING }, th.text);
@@ -2259,6 +2285,8 @@ mod tests {
             wifi: None,
             bluetooth: None,
             leds: None,
+            selftest: None,
+            selftest_file: Some(root.join("state/selftest.txt")),
             wake: crate::jobs::no_wake(),
         };
         T { app: App::new(cfg, t0), probe, root, t0 }
@@ -3664,6 +3692,190 @@ mod tests {
                     let problems = c.layout_problems();
                     assert!(problems.is_empty(), "{walk:?} {layout:?} {}: {problems:?}\n{}", th.name, t.app.text_dump(&c));
                 }
+            }
+        }
+    }
+
+    use crate::selftest::{self as st, Outcome};
+    use selftest::Phase;
+
+    struct FakeHw(std::sync::Arc<std::sync::Mutex<usize>>, st::Check);
+
+    impl st::Hw for FakeHw {
+        fn can_play(&self) -> bool {
+            true
+        }
+        fn tone(&self) -> std::io::Result<()> {
+            *self.0.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn ir(&self) -> st::Check {
+            self.1.clone()
+        }
+    }
+
+    fn with_selftest(tag: &str) -> (T, std::sync::Arc<std::sync::Mutex<usize>>) {
+        let mut t = setup(tag, &["A"]);
+        let tones = std::sync::Arc::new(std::sync::Mutex::new(0));
+        t.app.st_jobs = Some(st::worker(Box::new(FakeHw(tones.clone(), st::fail("sent, received nothing"))), crate::jobs::no_wake()));
+        t.app.st_player = true;
+        (t, tones)
+    }
+
+    fn phase(t: &T) -> Option<Phase> {
+        t.app.st.as_ref().map(|r| r.phase)
+    }
+
+    fn start_selftest(t: &mut T, now: Instant) {
+        open_category(t, Page::About, now);
+        assert!(screen_text(&t.app).contains(text::SELF_TEST));
+        t.app.key(Key::Enter, now);
+        assert_eq!(phase(t), Some(Phase::Intro));
+        t.app.key(Key::Enter, now);
+    }
+
+    fn result_lines(t: &T) -> Vec<String> {
+        std::fs::read_to_string(t.root.join("state/selftest.txt")).unwrap().lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_self_test_walks_every_step_and_saves_its_results() {
+        let (mut t, tones) = with_selftest("selftest");
+        let now = t.t0;
+        assert!(t.app.st.is_none() && *tones.lock().unwrap() == 0, "nothing runs until it is started");
+        start_selftest(&mut t, now);
+        for i in 0..4 {
+            assert_eq!(phase(&t), Some(Phase::Colour(i)));
+            t.app.key(Key::Char('8'), now);
+        }
+        assert_eq!(phase(&t), Some(Phase::ScreenAsk));
+        t.app.key(Key::Enter, now);
+        assert_eq!(phase(&t), Some(Phase::Keys));
+        let brightness = t.app.settings.brightness;
+        for k in [Key::BrightnessUp, Key::Lock, Key::Help, Key::Char('q'), Key::Char('7')] {
+            t.app.key(k, now);
+        }
+        t.app.key_repeat(Key::Char('w'), now);
+        t.app.scan(0x42, now);
+        t.app.scan(0x7f, now);
+        assert_eq!(t.app.settings.brightness, brightness, "every key belongs to the picture");
+        assert_eq!(t.app.top(), Screen::SelfTest);
+        assert!(!t.app.help);
+        assert!(screen_text(&t.app).contains("Keys 3/46"), "{}", screen_text(&t.app));
+        t.app.key(Key::Esc, now);
+        t.app.key(Key::Esc, now + Duration::from_millis(100));
+        assert_eq!(phase(&t), Some(Phase::Sound));
+        settle(&mut t, now);
+        assert_eq!(*tones.lock().unwrap(), 1);
+        t.app.key(Key::Char('6'), now);
+        settle(&mut t, now);
+        assert_eq!(*tones.lock().unwrap(), 2, "Again plays it again");
+        t.app.key(Key::Enter, now);
+        assert_eq!(phase(&t), Some(Phase::IrAsk));
+        t.app.key(Key::Enter, now);
+        settle(&mut t, now);
+        assert_eq!(phase(&t), Some(Phase::Done(0)));
+        let lines = result_lines(&t);
+        assert_eq!(lines.len(), 8, "{lines:?}");
+        assert!(lines[0].starts_with("time 20"), "{lines:?}");
+        assert_eq!(lines[1], "screen pass red, green, blue and white even");
+        assert!(lines[2].starts_with("keys fail 4 of 46 keys; not pressed: 1 2 3 4 5 6 8 9 0 Del Tab Sym w"), "{}", lines[2]);
+        assert_eq!(lines[3], "battery pass 66%, 3.85 V, 31.2 C, Discharging");
+        assert_eq!(lines[4], "sound pass heard");
+        assert_eq!(lines[5], "ir fail sent, received nothing");
+        assert_eq!(lines[6], "radios pass Wi-Fi connected, Bluetooth 1 connected");
+        assert!(lines[7].starts_with("cap skipped not detected"), "{}", lines[7]);
+        let summary = screen_text(&t.app);
+        assert!(summary.contains("Keys") && summary.contains("fail") && summary.contains("skipped"), "{summary}");
+        t.app.key(Key::Down, now);
+        assert!(screen_text(&t.app).contains("4 of 46 keys"), "the selected step's detail");
+        t.app.key(Key::Esc, now);
+        assert!(t.app.st.is_none());
+        assert_eq!(t.app.top(), Screen::Page { page: Page::About, sel: 0 });
+    }
+
+    #[test]
+    fn all_keys_pass_and_the_last_press_goes_no_further() {
+        let (mut t, _) = with_selftest("selftestkeys");
+        let now = t.t0;
+        start_selftest(&mut t, now);
+        t.app.st.as_mut().unwrap().phase = Phase::Keys;
+        let last = st::all_keys().last().unwrap();
+        for k in st::all_keys().filter(|k| k.0 != last.0) {
+            t.app.scan(k.0, now);
+        }
+        assert_eq!(phase(&t), Some(Phase::Keys));
+        t.app.key(Key::Char(' '), now);
+        t.app.scan(last.0, now);
+        assert_eq!(phase(&t), Some(Phase::Sound));
+        assert_eq!(t.app.st.as_ref().unwrap().results[st::KEYS], Some(st::pass("all 46 keys")));
+        t.app.scan(0x40, now);
+        assert_eq!(phase(&t), Some(Phase::Sound), "positions count only on the key picture");
+    }
+
+    #[test]
+    fn esc_stops_the_self_test_and_the_rest_is_skipped() {
+        let (mut t, _) = with_selftest("selftestesc");
+        let now = t.t0;
+        start_selftest(&mut t, now);
+        t.app.key(Key::Esc, now);
+        assert_eq!(phase(&t), Some(Phase::ScreenAsk), "Esc on a colour goes to the question");
+        t.app.key(Key::Char('4'), now);
+        assert_eq!(phase(&t), Some(Phase::Keys));
+        t.app.key(Key::Esc, now);
+        t.app.key(Key::Esc, now + Duration::from_secs(1));
+        assert_eq!(phase(&t), Some(Phase::Keys), "two slow Escs are two key presses");
+        t.app.key(Key::Esc, now + Duration::from_millis(1200));
+        settle(&mut t, now);
+        t.app.key(Key::Esc, now);
+        assert_eq!(phase(&t), Some(Phase::Done(0)));
+        let lines = result_lines(&t);
+        assert_eq!(lines[1], "screen fail a colour did not fill evenly");
+        assert!(lines[2].starts_with("keys fail 1 of 46"), "{}", lines[2]);
+        assert_eq!(&lines[4..], ["sound skipped stopped", "ir skipped stopped", "radios skipped stopped", "cap skipped stopped"]);
+    }
+
+    #[test]
+    fn without_a_player_or_ir_those_steps_are_skipped() {
+        let mut t = setup("selftestnohw", &["A"]);
+        let now = t.t0;
+        t.probe.borrow_mut().battery = None;
+        t.probe.borrow_mut().wifi = Wifi::None;
+        start_selftest(&mut t, now);
+        t.app.key(Key::Esc, now);
+        t.app.key(Key::Enter, now);
+        t.app.key(Key::Esc, now);
+        t.app.key(Key::Esc, now);
+        assert_eq!(phase(&t), Some(Phase::IrAsk));
+        t.app.key(Key::Enter, now);
+        assert_eq!(phase(&t), Some(Phase::Done(0)));
+        let r = &t.app.st.as_ref().unwrap().results;
+        assert_eq!(r[st::SOUND], Some(st::skipped(text::ST_NO_HW)));
+        assert_eq!(r[st::IR], Some(st::skipped(text::ST_NO_HW)));
+        assert_eq!(r[st::BATTERY].as_ref().map(|c| c.outcome), Some(Outcome::Fail));
+        assert_eq!(r[st::RADIOS].as_ref().map(|c| c.outcome), Some(Outcome::Fail));
+    }
+
+    #[test]
+    fn self_test_screens_fit_the_panel() {
+        let (mut t, _) = with_selftest("selftestlayout");
+        let now = t.t0;
+        start_selftest(&mut t, now);
+        let long = "a very long detail that goes on well past the edge of the panel and further";
+        let phases = [Phase::Intro, Phase::ScreenAsk, Phase::Keys, Phase::Sound, Phase::IrAsk, Phase::Ir, Phase::Done(0), Phase::Done(6)];
+        for theme in 0..THEMES.len() {
+            t.app.settings.theme = theme;
+            for p in phases {
+                let run = t.app.st.as_mut().unwrap();
+                run.phase = p;
+                run.play_err = Some(long.into());
+                run.results = vec![Some(st::fail(long)); st::STEPS.len()];
+                for k in st::all_keys().step_by(3) {
+                    run.keys.scan(k.0);
+                }
+                let mut c = Canvas::new();
+                t.app.draw(&mut c);
+                assert!(c.layout_problems().is_empty(), "{p:?}: {:?}\n{}", c.layout_problems(), t.app.text_dump(&c));
             }
         }
     }
