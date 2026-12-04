@@ -48,6 +48,7 @@ pub enum Act {
     Connect(Device),
     Disconnect(Device),
     Forget(Device),
+    ForgetAll,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +59,7 @@ pub enum Done {
     Connected(Device),
     Disconnected(String),
     Forgot(String),
+    ForgotAll,
 }
 
 #[derive(Debug)]
@@ -85,6 +87,7 @@ pub fn worker(b: Box<dyn Backend>, wake: Wake) -> Worker<Act, Reply> {
             }
             Act::Disconnect(d) => (Done::Disconnected(d.name), b.disconnect(&d.mac)),
             Act::Forget(d) => (Done::Forgot(d.name), b.remove(&d.mac)),
+            Act::ForgetAll => (Done::ForgotAll, b.read().and_then(|s| s.devices.iter().try_for_each(|d| b.remove(&d.mac)))),
         };
         post(Reply::Done { done, result: result.map_err(|e| e.to_string()), state: b.read().map_err(|e| e.to_string()) });
     })

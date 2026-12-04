@@ -88,6 +88,7 @@ enum Page {
     Bluetooth,
     BtForget,
     Ports,
+    Reset,
     Coming(&'static str),
     /// The tool behind the page is not installed.
     Missing(&'static str),
@@ -417,7 +418,7 @@ impl App {
             wifi::Act::Scan => self.wlan_doing = Some(text::SCANNING.into()),
             wifi::Act::Radio(on) => self.wlan_doing = Some((if *on { text::TURNING_ON } else { text::TURNING_OFF }).into()),
             wifi::Act::Connect(n, _) => self.wlan_doing = Some(text::connecting(&n.ssid)),
-            wifi::Act::Read | wifi::Act::Forget(_) => {}
+            wifi::Act::Read | wifi::Act::Forget(_) | wifi::Act::ForgetAll => {}
         }
         w.send(act);
         self.dirty = true;
@@ -529,7 +530,7 @@ impl App {
             Act::Scan => self.blue_doing = Some(text::SCANNING.into()),
             Act::Power(on) => self.blue_doing = Some((if *on { text::TURNING_ON } else { text::TURNING_OFF }).into()),
             Act::Pair(d) | Act::Connect(d) => self.blue_doing = Some(text::connecting(&d.name)),
-            Act::Read | Act::Disconnect(_) | Act::Forget(_) => {}
+            Act::Read | Act::Disconnect(_) | Act::Forget(_) | Act::ForgetAll => {}
         }
         w.send(act);
         self.dirty = true;
@@ -1021,6 +1022,19 @@ impl App {
             .then(|| self.light_since + Duration::from_secs(u64::from(self.settings.wifi_idle)))
     }
 
+    fn reset(&mut self, now: Instant) {
+        let bridge = self.settings.bridge;
+        self.settings = Settings { bridge, ..Settings::default() };
+        self.settings_dirty = true;
+        self.save_settings();
+        self.rescan();
+        self.sel = 0;
+        self.wlan_send(wifi::Act::ForgetAll);
+        self.blue_send(bluetooth::Act::ForgetAll);
+        self.pop();
+        self.toast(text::RESET_DONE, false, now);
+    }
+
     fn port_path(&self, i: usize) -> Option<PathBuf> {
         Some(self.leds.as_ref()?.join(PORTS[i].1).join("brightness"))
     }
@@ -1454,6 +1468,14 @@ impl App {
             }
             return;
         }
+        if page == Page::Reset {
+            match k {
+                Key::Enter | Key::Right => self.reset(now),
+                Key::Esc | Key::Left => self.pop(),
+                _ => {}
+            }
+            return;
+        }
         if let Page::Revoke(i) = page {
             match k {
                 Key::Enter | Key::Right => {
@@ -1599,6 +1621,7 @@ impl App {
             },
             Screen::Page { page: Page::BtForget, .. } => vec![BACK, danger(text::FORGET, Key::Enter)],
             Screen::Page { page: Page::WifiForget, .. } => vec![BACK, danger(text::FORGET, Key::Enter)],
+            Screen::Page { page: Page::Reset, .. } => vec![BACK, danger(text::RESET, Key::Enter)],
             Screen::Page { page: Page::Power, sel: 0 } => vec![BACK, soft(text::LOCK, Key::Enter)],
             Screen::Page { page: Page::Power, sel } => vec![BACK, danger(POWER_ROWS[sel.min(POWER_ROWS.len() - 1)], Key::Enter)],
             Screen::Page { page: Page::Ports, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
@@ -1780,7 +1803,7 @@ impl App {
                 Bt::Off => (text::OFF.into(), Tone::Dim),
                 Bt::None => (String::new(), Tone::Dim),
             },
-            Page::WifiPassword | Page::WifiForget | Page::BtForget => (String::new(), Tone::Dim),
+            Page::WifiPassword | Page::WifiForget | Page::BtForget | Page::Reset => (String::new(), Tone::Dim),
             Page::Sound => match &self.snd {
                 Some(s) if s.muted => (text::MUTED.into(), Tone::Live),
                 Some(s) => (format!("{}%", s.pct), Tone::Live),
@@ -1950,6 +1973,7 @@ impl App {
                     f.draw(c, IN_X, IN_Y + (4 + i as i32) * CELL_H, line, th.dim);
                 }
             }
+            Page::Reset => ui::message(c, th, IN_Y, text::RESET_TITLE, &text::RESET_BODY),
             Page::WifiForget => {
                 let ssid = self.wlan_target.as_ref().map_or("", |n| n.ssid.as_str());
                 ui::message(c, th, IN_Y, &ui::fit_chars(&text::forget_title(ssid), 38), &text::FORGET_BODY);
@@ -2118,7 +2142,7 @@ impl App {
     }
 }
 
-const CATEGORIES: [(&str, Page); 9] = [
+const CATEGORIES: [(&str, Page); 10] = [
     (text::DISPLAY, Page::Display),
     (text::BATTERY, Page::Battery),
     (text::POWER, Page::Power),
@@ -2128,6 +2152,7 @@ const CATEGORIES: [(&str, Page); 9] = [
     (text::SOUND, Page::Sound),
     (text::PORTS, Page::Ports),
     (text::UPDATES, Page::Coming(text::UPDATES)),
+    (text::RESET, Page::Reset),
 ];
 
 const DISPLAY_OPTS: [(&str, &str); 5] = [
@@ -2856,7 +2881,7 @@ mod tests {
     #[test]
     fn help_lines_fit_the_screen() {
         let (mut t, _) = with_sound("helpfit");
-        let pages = [Page::Display, Page::Sound, Page::Wifi, Page::WifiPassword, Page::WifiForget, Page::Bluetooth, Page::BtForget, Page::Power, Page::Updates, Page::Developer, Page::Coming(text::TERMINAL)];
+        let pages = [Page::Display, Page::Sound, Page::Wifi, Page::WifiPassword, Page::WifiForget, Page::Bluetooth, Page::BtForget, Page::Power, Page::Updates, Page::Developer, Page::Ports, Page::Reset, Page::Coming(text::TERMINAL)];
         let screens: Vec<Screen> = [Screen::Home, Screen::Settings { sel: 0 }].into_iter().chain(pages.iter().map(|&page| Screen::Page { page, sel: 0 })).collect();
         for s in screens {
             t.app.stack = vec![Screen::Home, s];
@@ -2930,6 +2955,10 @@ mod tests {
                 }
             }
             Ok(())
+        }
+        fn saved(&self) -> std::io::Result<Vec<String>> {
+            let s = self.0.lock().unwrap();
+            Ok(s.state.networks.iter().filter_map(|n| n.saved.clone()).chain(["out-of-range".to_string()]).collect())
         }
         fn forget(&self, uuid: &str) -> std::io::Result<()> {
             let mut s = self.0.lock().unwrap();
@@ -3150,6 +3179,32 @@ mod tests {
         t.app.key(Key::Right, t0 + Duration::from_secs(4000));
         settle(&mut t, t0 + Duration::from_secs(4000));
         assert!(!fake.0.lock().unwrap().state.radio);
+    }
+
+    #[test]
+    fn reset_restores_defaults_and_forgets_networks_and_pairings() {
+        let (mut t, wifi) = with_wifi("reset");
+        let bt = FakeBt::default();
+        bt.0.lock().unwrap().state = bluetooth::State { powered: true, devices: vec![dev(BUDS, "Earbuds Pro", true, false), dev(KEYS, "Travel Keyboard", true, true)] };
+        t.app.blue_jobs = Some(bluetooth::worker(Box::new(bt.clone()), crate::jobs::no_wake()));
+        let now = t.t0;
+        t.app.settings.theme = 1;
+        t.app.settings.bridge = true;
+        t.app.settings.order = vec!["a".into(), ":terminal".into(), ":settings".into()];
+        open_category(&mut t, Page::Reset, now);
+        assert!(screen_text(&t.app).contains(text::RESET_TITLE));
+        t.app.key(Key::Enter, now);
+        settle(&mut t, now);
+        let d = Settings::default();
+        assert_eq!((t.app.settings.theme, t.app.settings.bridge), (d.theme, true), "USB/bridge developer state kept");
+        assert_eq!(names(&t.app), ["Settings", "Terminal", "A"]);
+        let start = Instant::now();
+        while (wifi.0.lock().unwrap().forgot.len() < 3 || !bt.0.lock().unwrap().state.devices.is_empty()) && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(wifi.0.lock().unwrap().forgot, ["u1", "u2", "out-of-range"]);
+        assert!(bt.0.lock().unwrap().state.devices.is_empty());
+        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| !e && m == text::RESET_DONE));
     }
 
     #[test]

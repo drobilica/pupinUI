@@ -46,6 +46,8 @@ pub trait Backend: Send {
     fn set_radio(&self, on: bool) -> io::Result<()>;
     fn connect(&self, net: &Network, password: Option<&str>) -> io::Result<()>;
     fn forget(&self, uuid: &str) -> io::Result<()>;
+    /// Every saved Wi-Fi connection's uuid, in range or not.
+    fn saved(&self) -> io::Result<Vec<String>>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +57,7 @@ pub enum Act {
     Radio(bool),
     Connect(Network, Option<String>),
     Forget(Network),
+    ForgetAll,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +66,7 @@ pub enum Done {
     Radio(bool),
     Connected(String),
     Forgot(String),
+    ForgotAll,
 }
 
 #[derive(Debug)]
@@ -79,6 +83,7 @@ pub fn worker(b: Box<dyn Backend>, wake: Wake) -> Worker<Act, Reply> {
             Act::Radio(on) => (Done::Radio(*on), b.set_radio(*on)),
             Act::Connect(n, pw) => (Done::Connected(n.ssid.clone()), b.connect(n, pw.as_deref())),
             Act::Forget(n) => (Done::Forgot(n.ssid.clone()), n.saved.as_deref().map_or(Ok(()), |u| b.forget(u))),
+            Act::ForgetAll => (Done::ForgotAll, b.saved().and_then(|all| all.iter().try_for_each(|u| b.forget(u)))),
         };
         let mut state = b.read(matches!(act, Act::Scan | Act::Radio(true)));
         if act == Act::Radio(true) && result.is_ok() {
@@ -196,6 +201,10 @@ impl Nmcli {
 }
 
 impl Backend for Nmcli {
+    fn saved(&self) -> io::Result<Vec<String>> {
+        Ok(parse_saved(&self.run(&["-t", "-f", "NAME,UUID,TYPE", "connection", "show"], WAIT)?))
+    }
+
     fn read(&self, scan: bool) -> io::Result<State> {
         let radio = self.run(&["radio", "wifi"], WAIT)?.trim() == "enabled";
         let (device, dev_state) = self.device()?;
