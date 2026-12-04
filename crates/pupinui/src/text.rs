@@ -177,3 +177,25 @@ pub fn revoke_title(label: &str) -> String {
 pub fn revoked(label: &str) -> String {
     format!("Revoked {label}")
 }
+
+pub const CHECK_UPDATES: &str = "Check for updates";
+pub const INSTALL_UPDATES: &str = "Install updates";
+pub const REBOOT_TO_FINISH: &str = "Reboot to finish";
+pub const RESTART_HOME: &str = "Restart home screen";
+pub const CHECKING: &str = "Checking…";
+pub const INSTALLING: &str = "Installing…";
+pub const UP_TO_DATE: &str = "Up to date";
+pub const NOT_CHECKED: &str = "Not checked";
+pub const UPDATE_FAILED: &str = "Failed";
+pub const CHECK: &str = "Check";
+pub const INSTALL: &str = "Install";
+pub const RESTART: &str = "Restart";
+pub const UPDATES_KERNEL_NOTE: [&str; 3] = ["A new kernel runs once first; if the", "screen stays dark, the old kernel", "comes back by itself."];
+
+pub fn updates_count(n: usize) -> String {
+    if n == 1 { "1 update".into() } else { format!("{n} updates") }
+}
+
+pub fn updates_new(n: usize) -> String {
+    format!("{n} new")
+}

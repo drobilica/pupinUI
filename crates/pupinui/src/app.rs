@@ -7,6 +7,7 @@ use crate::probes::{About, Bt, Wifi};
 use crate::registry::{self, Source};
 use crate::settings::{self, Layout, Settings};
 use crate::status::{self, Change, Dirs};
+use crate::updates::{self, Updates};
 use crate::{clock, text};
 use pupin_ui::font::fonts;
 use pupin_ui::gfx::{Canvas, W};
@@ -34,6 +35,8 @@ pub const CRITICAL_CONFIRM: Duration = Duration::from_secs(5);
 pub const CRITICAL_MAX_MV: u32 = 3700;
 const CRITICAL_REARM_PCT: u8 = CRITICAL_PCT + 3;
 pub const COUNTDOWN: Duration = Duration::from_secs(10);
+/// How often the Updates page reads the helper's state while apt runs.
+const UPD_POLL: Duration = Duration::from_secs(1);
 /// Still running this long after asking for power off: it did not happen.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const MOVE_KEY: Key = Key::Char('\u{10}');
@@ -65,7 +68,16 @@ enum Page {
     Developer,
     Computers,
     Revoke(usize),
+    Updates,
     Coming(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UpdAction {
+    Check,
+    Install,
+    Reboot,
+    Restart,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -183,6 +195,11 @@ pub struct App {
     critical_latched: bool,
     in_app: bool,
     adb: Option<Box<dyn Adb>>,
+    updates: Option<Box<dyn Updates>>,
+    upd: updates::Status,
+    upd_poll: Option<Instant>,
+    /// The home screen should end, so that systemd starts the newly installed version.
+    pub restart: bool,
     adb_status: adb::Status,
     computers: Vec<adb::Computer>,
     prompts: VecDeque<adb::Prompt>,
@@ -207,6 +224,8 @@ pub struct Config {
     pub probe: Box<dyn Probe>,
     /// USB debugging, offered only with a helper.
     pub adb: Option<Box<dyn Adb>>,
+    /// Settings → Updates, offered only with a helper.
+    pub updates: Option<Box<dyn Updates>>,
 }
 
 fn builtin(png: &[u8]) -> Image {
@@ -245,6 +264,10 @@ impl App {
             critical_latched: false,
             in_app: false,
             adb: cfg.adb,
+            updates: cfg.updates,
+            upd: updates::Status::default(),
+            upd_poll: None,
+            restart: false,
             adb_status: adb::Status::default(),
             computers: Vec::new(),
             prompts: VecDeque::new(),
@@ -259,7 +282,76 @@ impl App {
         };
         app.refresh_all(now);
         app.adb_refresh(false);
+        app.upd_refresh(now);
         app
+    }
+
+    fn upd_refresh(&mut self, now: Instant) {
+        let Some(u) = &self.updates else { return };
+        match u.status() {
+            Ok(s) => {
+                if s != self.upd {
+                    self.upd = s;
+                    self.dirty = true;
+                }
+            }
+            Err(e) => eprintln!("pupinui: updates status: {e}"),
+        }
+        self.upd_poll = self.upd.busy().then(|| now + UPD_POLL);
+        if let Screen::Page { page: Page::Updates, sel } = self.top() {
+            let last = self.upd_actions().len().saturating_sub(1);
+            if sel > last {
+                self.set_top(Screen::Page { page: Page::Updates, sel: last });
+            }
+        }
+    }
+
+    fn upd_page_open(&self) -> bool {
+        matches!(self.top(), Screen::Page { page: Page::Updates, .. })
+    }
+
+    fn upd_actions(&self) -> Vec<(&'static str, String, UpdAction)> {
+        use updates::State;
+        let u = &self.upd;
+        let check = match u.state {
+            State::Checking => text::CHECKING.into(),
+            State::Failed => text::UPDATE_FAILED.into(),
+            State::Checked | State::Installed | State::Installing if u.count == 0 => text::UP_TO_DATE.into(),
+            State::Checked | State::Installed | State::Installing => text::updates_count(u.count),
+            State::Idle => text::NOT_CHECKED.into(),
+        };
+        let mut v = vec![(text::CHECK_UPDATES, check, UpdAction::Check)];
+        if u.state == State::Installing {
+            v.push((text::INSTALL_UPDATES, text::INSTALLING.into(), UpdAction::Install));
+        } else if u.count > 0 && !u.busy() {
+            v.push((text::INSTALL_UPDATES, text::updates_count(u.count), UpdAction::Install));
+        }
+        if !u.busy() && u.reboot {
+            v.push((text::REBOOT_TO_FINISH, String::new(), UpdAction::Reboot));
+        } else if !u.busy() && u.ui {
+            v.push((text::RESTART_HOME, String::new(), UpdAction::Restart));
+        }
+        v
+    }
+
+    fn upd_act(&mut self, a: UpdAction, now: Instant) {
+        match a {
+            UpdAction::Check | UpdAction::Install => {
+                let Some(u) = &self.updates else { return };
+                if self.upd.busy() {
+                    return;
+                }
+                if let Err(e) = u.start(a == UpdAction::Install) {
+                    self.toast(format!("{}: {e}", text::UPDATES), true, now);
+                }
+                self.upd_refresh(now);
+            }
+            UpdAction::Reboot => self.request_power(Power::Reboot, now),
+            UpdAction::Restart => {
+                self.save_settings();
+                self.restart = true;
+            }
+        }
     }
 
     /// USB debugging is offered and adbd is running: keep its framework socket connected.
@@ -409,6 +501,11 @@ impl App {
 
     fn categories(&self) -> Vec<(&'static str, Page)> {
         let mut v = CATEGORIES.to_vec();
+        if self.updates.is_some()
+            && let Some(c) = v.iter_mut().find(|c| c.1 == Page::Coming(text::UPDATES))
+        {
+            c.1 = Page::Updates;
+        }
         if self.adb.is_some() {
             v.insert(4, (text::DEVELOPER, Page::Developer));
         }
@@ -616,6 +713,9 @@ impl App {
             d.push(*since + STOP_TIMEOUT);
         }
         d.extend(self.battery_deadline());
+        if self.light != Light::Off && self.upd_page_open() && self.upd.busy() {
+            d.push(self.upd_poll.unwrap_or(now));
+        }
         match self.light {
             Light::On => {
                 if self.settings.screen_off > 0 && !self.counting() {
@@ -672,6 +772,9 @@ impl App {
         }
         if self.light != Light::Off && now >= self.minute_at {
             self.minute(now);
+        }
+        if self.light != Light::Off && self.upd_page_open() && self.upd.busy() && self.upd_poll.is_none_or(|t| now >= t) {
+            self.upd_refresh(now);
         }
     }
 
@@ -845,6 +948,9 @@ impl App {
                         if page == Page::Developer {
                             self.adb_refresh(true);
                         }
+                        if page == Page::Updates {
+                            self.upd_refresh(now);
+                        }
                     }
                     Key::Esc | Key::Left => self.pop(),
                     _ => {}
@@ -945,6 +1051,7 @@ impl App {
             Page::Power => 2,
             Page::Developer => 2,
             Page::Computers => self.computers.len(),
+            Page::Updates => self.upd_actions().len(),
             _ => 0,
         };
         match k {
@@ -981,6 +1088,11 @@ impl App {
             Page::Power if matches!(k, Key::Enter | Key::Right) => {
                 self.request_power(if sel == 0 { Power::Off } else { Power::Reboot }, now);
             }
+            Page::Updates if matches!(k, Key::Enter | Key::Right) => {
+                if let Some(&(_, _, a)) = self.upd_actions().get(sel) {
+                    self.upd_act(a, now);
+                }
+            }
             _ => {}
         }
     }
@@ -999,6 +1111,13 @@ impl App {
             Screen::Page { page: Page::Display, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::Power, sel } => vec![BACK, danger(if sel == 0 { text::POWER_OFF } else { text::REBOOT }, Key::Enter)],
             Screen::Page { page: Page::Developer, sel } => vec![BACK, soft(if sel == 0 { text::CHANGE } else { text::OPEN }, Key::Enter)],
+            Screen::Page { page: Page::Updates, sel } => match self.upd_actions().get(sel).map(|a| a.2) {
+                Some(UpdAction::Check) => vec![BACK, soft(text::CHECK, Key::Enter)],
+                Some(UpdAction::Install) => vec![BACK, soft(text::INSTALL, Key::Enter)],
+                Some(UpdAction::Reboot) => vec![BACK, danger(text::REBOOT, Key::Enter)],
+                Some(UpdAction::Restart) => vec![BACK, soft(text::RESTART, Key::Enter)],
+                None => vec![BACK],
+            },
             Screen::Page { page: Page::Computers, .. } if !self.computers.is_empty() => vec![BACK, danger(text::REVOKE, Key::Enter)],
             Screen::Page { page: Page::Revoke(_), .. } => vec![BACK, danger(text::REVOKE, Key::Enter)],
             Screen::Page { .. } => vec![BACK],
@@ -1141,6 +1260,11 @@ impl App {
             Page::Developer if self.adb_on() => (text::ON.into(), Tone::Live),
             Page::Developer => (text::OFF.into(), Tone::Dim),
             Page::Coming(_) => (text::COMING.into(), Tone::Dim),
+            Page::Updates if self.upd.busy() => ("…".into(), Tone::Live),
+            Page::Updates if self.upd.reboot => (text::REBOOT.into(), Tone::Live),
+            Page::Updates if self.upd.ui => (text::RESTART.into(), Tone::Live),
+            Page::Updates if self.upd.count > 0 => (text::updates_new(self.upd.count), Tone::Live),
+            Page::Updates => (String::new(), Tone::Dim),
             Page::Computers | Page::Revoke(_) => (String::new(), Tone::Dim),
         }
     }
@@ -1233,6 +1357,21 @@ impl App {
                 let tail: &[&str] = if on { &text::ADB_GUIDE_DONE } else { &text::ADB_NOTE };
                 for (i, line) in text::ADB_GUIDE.iter().chain(tail).enumerate() {
                     f.draw(c, IN_X, IN_Y + (3 + i as i32) * CELL_H, line, th.dim);
+                }
+            }
+            Page::Updates => {
+                let acts = self.upd_actions();
+                let rows: Vec<Row> = acts.iter().map(|(l, r, _)| Row { label: l, right: r, right_tone: Tone::Live }).collect();
+                ui::list(c, th, IN_X, IN_Y, IN_W, rows.len(), &rows, sel);
+                let mut y = IN_Y + (rows.len() as i32 + 1) * CELL_H;
+                if self.upd.busy() || self.upd.state == updates::State::Failed {
+                    f.draw(c, IN_X, y, &ui::fit_chars(&self.upd.last, 38), th.dim);
+                    y += CELL_H;
+                }
+                if self.upd.reboot {
+                    for (i, line) in text::UPDATES_KERNEL_NOTE.iter().enumerate() {
+                        f.draw(c, IN_X, y + i as i32 * CELL_H, line, th.dim);
+                    }
                 }
             }
             Page::Computers if self.computers.is_empty() => ui::message(c, th, IN_Y, text::NO_COMPUTERS, &text::NO_COMPUTERS_BODY),
@@ -1388,6 +1527,7 @@ mod tests {
             dirs: Some(dirs),
             probe: Box::new(probe.clone()),
             adb,
+            updates: None,
         };
         T { app: App::new(cfg, t0), probe, root, t0 }
     }
@@ -1750,6 +1890,75 @@ mod tests {
     }
 
     const KEY2: &str = "aGVsbG8gd29ybGQ= bob@desk";
+
+    #[derive(Clone, Default)]
+    struct FakeUpdates(Rc<RefCell<(updates::Status, Vec<bool>)>>);
+
+    impl Updates for FakeUpdates {
+        fn start(&self, install: bool) -> std::io::Result<()> {
+            let mut s = self.0.borrow_mut();
+            s.1.push(install);
+            s.0.state = if install { updates::State::Installing } else { updates::State::Checking };
+            s.0.last = "Get:1 https://drobilica.com/apt".into();
+            Ok(())
+        }
+        fn status(&self) -> std::io::Result<updates::Status> {
+            Ok(self.0.borrow().0.clone())
+        }
+    }
+
+    fn open_updates(t: &mut T, now: Instant) {
+        t.app.key(Key::Enter, now);
+        let cats = t.app.categories();
+        let i = cats.iter().position(|c| c.1 == Page::Updates).expect("Updates offered");
+        for _ in 0..i {
+            t.app.key(Key::Down, now);
+        }
+        t.app.key(Key::Enter, now);
+        assert!(t.app.upd_page_open());
+    }
+
+    #[test]
+    fn updates_check_install_then_reboot() {
+        let mut t = setup("updates", &["A"]);
+        let fake = FakeUpdates::default();
+        t.app.updates = Some(Box::new(fake.clone()));
+        let now = t.t0;
+        open_updates(&mut t, now);
+        assert!(screen_text(&t.app).contains("Not checked"));
+        t.app.key(Key::Enter, now);
+        assert_eq!(fake.0.borrow().1, [false]);
+        assert!(screen_text(&t.app).contains("Checking"));
+        let poll = t.app.next_deadline(now).unwrap();
+        assert!(poll <= now + UPD_POLL, "polls while apt runs");
+        fake.0.borrow_mut().0 = updates::Status { state: updates::State::Checked, count: 2, ..Default::default() };
+        t.app.tick(now + UPD_POLL);
+        let shown = screen_text(&t.app);
+        assert!(shown.contains("2 updates") && shown.contains("Install updates"), "{shown}");
+        t.app.key(Key::Down, now);
+        t.app.key(Key::Enter, now + UPD_POLL);
+        assert_eq!(fake.0.borrow().1, [false, true]);
+        fake.0.borrow_mut().0 = updates::Status { state: updates::State::Installed, reboot: true, ui: true, ..Default::default() };
+        t.app.tick(now + 3 * UPD_POLL);
+        let shown = screen_text(&t.app);
+        assert!(shown.contains("Reboot to finish") && !shown.contains("Restart home"), "{shown}");
+        t.app.key(Key::Enter, now);
+        assert_eq!(t.app.power.take(), Some(Power::Reboot));
+    }
+
+    #[test]
+    fn a_new_home_screen_asks_for_a_restart_and_updates_stay_hidden_without_a_helper() {
+        let mut t = setup("updates-ui", &["A"]);
+        assert!(!t.app.categories().iter().any(|c| c.1 == Page::Updates));
+        let fake = FakeUpdates::default();
+        fake.0.borrow_mut().0 = updates::Status { state: updates::State::Installed, ui: true, ..Default::default() };
+        t.app.updates = Some(Box::new(fake));
+        let now = t.t0;
+        open_updates(&mut t, now);
+        t.app.key(Key::Down, now);
+        t.app.key(Key::Enter, now);
+        assert!(t.app.restart);
+    }
 
     fn with_adb(tag: &str, on: bool) -> (T, FakeAdb) {
         let fake = FakeAdb::default();

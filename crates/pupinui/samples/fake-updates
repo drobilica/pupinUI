@@ -1,0 +1,29 @@
+#!/bin/sh
+# Stands in for pupinOS's /usr/lib/pupinos/updates in the simulator: a check finds two
+# updates after 3 s, an install takes 5 s and asks for a reboot.
+d=${TMPDIR:-/tmp}/pupinui-fake-updates-$(id -u)
+mkdir -p "$d"
+now=$(date +%s)
+case $1 in
+check | install)
+    echo "$1 $now" > "$d/job"
+    ;;
+status)
+    read -r job at < "$d/job" 2>/dev/null || { printf 'state=idle\ncount=0\nreboot=no\nui=no\nlast=\n'; exit 0; }
+    if [ "$job" = check ]; then
+        if [ $((now - at)) -lt 3 ]; then
+            printf 'state=checking\ncount=0\nreboot=no\nui=no\nlast=Get:1 https://drobilica.com/apt trixie InRelease\n'
+        else
+            printf 'state=checked\ncount=2\nreboot=no\nui=no\nlast=Reading package lists...\n'
+        fi
+    elif [ $((now - at)) -lt 5 ]; then
+        printf 'state=installing\ncount=2\nreboot=no\nui=no\nlast=Unpacking pupinui (0.1.1-1) over (0.1.0-1) ...\n'
+    else
+        printf 'state=installed\ncount=0\nreboot=yes\nui=yes\nlast=Setting up pupinui (0.1.1-1) ...\n'
+    fi
+    ;;
+*)
+    echo "usage: fake-updates check | install | status" >&2
+    exit 2
+    ;;
+esac

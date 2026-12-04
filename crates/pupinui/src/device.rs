@@ -22,7 +22,10 @@ const KILL_AFTER: Duration = Duration::from_secs(3);
 /// While an app runs, the fuel gauge is read at least this often besides its uevents.
 const BATTERY_POLL: Duration = Duration::from_secs(60);
 const POWER_WAIT: Duration = Duration::from_secs(10);
+/// `kernel-trial reboot` first copies a kernel and its overlays to the boot partition.
+const TRIAL_WAIT: Duration = Duration::from_secs(90);
 const KEYBOARD_WAIT: Duration = Duration::from_secs(5);
+const KERNEL_TRIAL: &str = "/usr/lib/pupinos/kernel-trial";
 const SCREEN_WAIT: Duration = Duration::from_secs(15);
 
 fn check(r: i32) -> io::Result<OwnedFd> {
@@ -183,6 +186,7 @@ pub fn run() -> io::Result<()> {
             dirs: dirs.clone(),
             probe: Box::new(RealProbe),
             adb: adb::Helper::find().map(|h| Box::new(h) as Box<dyn adb::Adb>),
+            updates: crate::updates::find().map(|h| Box::new(h) as Box<dyn crate::updates::Updates>),
         },
         now,
     );
@@ -212,6 +216,9 @@ pub fn run() -> io::Result<()> {
     let result = loop {
         let now = Instant::now();
         app.tick(now);
+        if app.restart {
+            break Ok(());
+        }
         link.want(app.adb_on(), now);
         for r in app.adb_replies.drain(..) {
             link.send(r);
@@ -453,15 +460,24 @@ struct PowerJob {
 }
 
 impl PowerJob {
+    /// A reboot on pupinOS goes through `kernel-trial`, which boots a newly installed kernel
+    /// once with tryboot, or reboots plainly.
     fn start(power: Power, sudo: bool, now: Instant) -> io::Result<PowerJob> {
         let verb = if power == Power::Off { "poweroff" } else { "reboot" };
+        let trial = power == Power::Reboot && std::path::Path::new(KERNEL_TRIAL).exists();
+        let sudo = sudo || trial;
         let mut c = if sudo { Command::new("sudo") } else { Command::new("systemctl") };
-        if sudo {
-            c.args(["-n", "systemctl"]);
+        if trial {
+            c.args(["-n", KERNEL_TRIAL, "reboot"]);
+        } else {
+            if sudo {
+                c.args(["-n", "systemctl"]);
+            }
+            c.args(["--no-ask-password", "--no-block", verb]);
         }
-        c.args(["--no-ask-password", "--no-block", verb]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         registry::reset_signals(&mut c);
-        Ok(PowerJob { power, sudo, child: c.spawn()?, deadline: now + POWER_WAIT })
+        Ok(PowerJob { power, sudo, child: c.spawn()?, deadline: now + if trial { TRIAL_WAIT } else { POWER_WAIT } })
     }
 
     /// Ok(None) once the request went through, Ok(Some) while waiting, Err when it failed.

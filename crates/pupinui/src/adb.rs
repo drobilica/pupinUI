@@ -82,10 +82,15 @@ impl Helper {
     /// `$PUPINUI_ADB_HELPER` run as it is, else the pupinOS helper through `sudo -n`; None
     /// when there is neither, and USB debugging is not offered.
     pub fn find() -> Option<Helper> {
-        if let Some(p) = std::env::var_os("PUPINUI_ADB_HELPER").filter(|p| !p.is_empty()) {
+        Helper::find_at("PUPINUI_ADB_HELPER", HELPER)
+    }
+
+    /// `$<env>` run as it is, else `path` through `sudo -n` when it exists.
+    pub fn find_at(env: &str, path: &str) -> Option<Helper> {
+        if let Some(p) = std::env::var_os(env).filter(|p| !p.is_empty()) {
             return Some(Helper { argv: vec![p] });
         }
-        Path::new(HELPER).exists().then(|| Helper { argv: vec!["sudo".into(), "-n".into(), HELPER.into()] })
+        Path::new(path).exists().then(|| Helper { argv: vec!["sudo".into(), "-n".into(), path.into()] })
     }
 
     #[cfg(any(test, feature = "sim"))]
@@ -93,7 +98,7 @@ impl Helper {
         Helper { argv: vec![path.into()] }
     }
 
-    fn run(&self, args: &[&str], input: Option<&str>) -> io::Result<String> {
+    pub(crate) fn run(&self, args: &[&str], input: Option<&str>) -> io::Result<String> {
         let mut c = Command::new(&self.argv[0]);
         c.args(&self.argv[1..]).args(args).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         crate::registry::reset_signals(&mut c);

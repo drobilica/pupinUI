@@ -8,8 +8,8 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 
 > **Status:** phase A works on the device: the home screen (Grid and Carousel), Settings
 > (Display, Battery, Power, About, Developer with USB debugging), launching apps,
-> screen-off and low battery. Wi-Fi, Bluetooth, Sound, Updates and the Terminal say
-> *coming*.
+> screen-off and low battery. Settings → Updates is done but not yet tried on the device.
+> Wi-Fi, Bluetooth, Sound and the Terminal say *coming*.
 
 ## Design
 
@@ -89,6 +89,17 @@ agrees) it counts down 10 s and powers off cleanly. Plugging in a charger stops 
 countdown, and so does the gauge reading above 3% again. If power off fails, it is not
 tried again until the battery has charged. This also works while an app is running: the
 app is asked to quit first.
+
+## Updates
+
+On pupinOS, *Settings → Updates* checks for and installs updates through
+`/usr/lib/pupinos/updates` (run with `sudo -n`), which runs apt in its own systemd unit, so
+leaving the page or restarting the home screen does not stop it. The page shows how many
+updates there are and apt's last line while it works. Afterwards it offers *Reboot to
+finish* when a new kernel waits for its trial boot, or *Restart home screen* when a new
+pupinUI was installed; the restart ends the process and systemd starts the new version.
+Every reboot goes through `/usr/lib/pupinos/kernel-trial reboot` when it exists. The page
+says *coming* when the helper is missing; the simulator uses `samples/fake-updates`.
 
 ## USB debugging
 

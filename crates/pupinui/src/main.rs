@@ -14,6 +14,7 @@ mod settings;
 mod sim;
 mod status;
 mod text;
+mod updates;
 
 pub const BRIDGE_PORT: u16 = 7879;
 pub const BRIDGE_MAGIC: &str = "pupinui";
