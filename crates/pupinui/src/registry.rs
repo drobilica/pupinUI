@@ -1,0 +1,210 @@
+//! Installed apps, from freedesktop-style .desktop files.
+
+use std::path::{Path, PathBuf};
+
+pub const NATIVE_DIR: &str = "/usr/share/pupinui/apps";
+pub const APPLAUNCH_DIR: &str = "/usr/share/APPLaunch/applications";
+const APPLAUNCH_BASE: &str = "/usr/share/APPLaunch";
+
+/// Where .desktop files are read from, first one wins on a clashing id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    pub dir: PathBuf,
+    /// What a relative `Icon=` path, and the app's working directory, are relative to.
+    pub base: PathBuf,
+}
+
+impl Source {
+    pub fn native(dir: impl Into<PathBuf>) -> Source {
+        let dir = dir.into();
+        Source { base: dir.clone(), dir }
+    }
+}
+
+/// `$PUPINUI_APP_DIRS` (colon-separated) or the system folders.
+pub fn sources() -> Vec<Source> {
+    if let Some(dirs) = std::env::var_os("PUPINUI_APP_DIRS") {
+        return std::env::split_paths(&dirs).map(Source::native).collect();
+    }
+    vec![Source::native(NATIVE_DIR), Source { dir: APPLAUNCH_DIR.into(), base: APPLAUNCH_BASE.into() }]
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct App {
+    pub id: String,
+    pub name: String,
+    pub comment: String,
+    pub exec: Vec<String>,
+    pub icon: Option<PathBuf>,
+    pub status_id: String,
+    pub cwd: PathBuf,
+}
+
+/// Every app in `sources`, in install order (oldest .desktop file first).
+pub fn scan(sources: &[Source]) -> Vec<App> {
+    let mut apps: Vec<(std::time::SystemTime, App)> = Vec::new();
+    for src in sources {
+        let Ok(rd) = std::fs::read_dir(&src.dir) else { continue };
+        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "desktop")).collect();
+        files.sort();
+        for path in files {
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+            if apps.iter().any(|(_, a)| a.id == id) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let installed = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            if let Some(app) = parse(&id, &text, &src.base) {
+                apps.push((installed, app));
+            }
+        }
+    }
+    apps.sort_by(|(ta, a), (tb, b)| ta.cmp(tb).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    apps.into_iter().map(|(_, a)| a).collect()
+}
+
+/// One .desktop file; None when it is not a launchable, visible application.
+pub fn parse(id: &str, text: &str, base: &Path) -> Option<App> {
+    let mut in_entry = false;
+    let mut get = std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            get.entry(k.trim().to_string()).or_insert_with(|| v.trim().to_string());
+        }
+    }
+    let val = |k: &str| get.get(k).map(String::as_str).filter(|v| !v.is_empty());
+    let yes = |k: &str| val(k).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if !in_entry && get.is_empty() {
+        return None;
+    }
+    if val("Type").is_some_and(|t| t != "Application") || yes("Hidden") || yes("NoDisplay") || yes("Terminal") {
+        return None;
+    }
+    let exec = split_exec(val("Exec")?);
+    if exec.is_empty() {
+        return None;
+    }
+    let icon = val("X-Pupin-Icon").or(val("Icon")).filter(|i| i.ends_with(".png")).map(|i| base.join(i));
+    Some(App {
+        id: id.to_string(),
+        name: val("Name").unwrap_or(id).to_string(),
+        comment: val("Comment").unwrap_or("").to_string(),
+        exec,
+        icon,
+        status_id: val("X-Pupin-Status").unwrap_or(id).to_string(),
+        cwd: base.to_path_buf(),
+    })
+}
+
+/// An `Exec=` value as arguments: double quotes group, backslash escapes inside them, and
+/// field codes (%f, %U, ...) are dropped since nothing is ever opened with a file.
+pub fn split_exec(exec: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut started) = (false, false);
+    let mut chars = exec.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            '\\' if quoted => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            '%' => match chars.next() {
+                Some('%') => cur.push('%'),
+                Some(_) => started |= !cur.is_empty(),
+                None => cur.push('%'),
+            },
+            c if c.is_whitespace() && !quoted => {
+                if started || !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+                started = false;
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started || !cur.is_empty() {
+        args.push(cur);
+    }
+    args.retain(|a| !a.is_empty());
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RFTOOL: &str = "[Desktop Entry]\nType=Application\nName=RFtool\nComment=RF multi-tool\nExec=/usr/share/APPLaunch/bin/rftool\nIcon=share/images/rftool.pixel.png\nTerminal=false\nSysplause=true\n";
+
+    #[test]
+    fn an_applaunch_entry_reads_with_its_icon_beside_the_launcher() {
+        let app = parse("rftool", RFTOOL, Path::new("/usr/share/APPLaunch")).unwrap();
+        assert_eq!(app.name, "RFtool");
+        assert_eq!(app.exec, vec!["/usr/share/APPLaunch/bin/rftool"]);
+        assert_eq!(app.icon.as_deref(), Some(Path::new("/usr/share/APPLaunch/share/images/rftool.pixel.png")));
+        assert_eq!(app.status_id, "rftool");
+        assert_eq!(app.cwd, Path::new("/usr/share/APPLaunch"));
+    }
+
+    #[test]
+    fn pupin_keys_override_and_hidden_entries_are_skipped() {
+        let text = "# x\n[Desktop Entry]\nName=Clock\nName[de]=Uhr\nExec=clock --big %U\nIcon=clock\nX-Pupin-Icon=/opt/clock/icon64.png\nX-Pupin-Status=time\n[Desktop Action x]\nName=Other\n";
+        let app = parse("clock", text, Path::new("/usr/share/pupinui/apps")).unwrap();
+        assert_eq!(app.name, "Clock");
+        assert_eq!(app.exec, vec!["clock", "--big"]);
+        assert_eq!(app.icon.as_deref(), Some(Path::new("/opt/clock/icon64.png")));
+        assert_eq!(app.status_id, "time");
+        for skip in ["NoDisplay=true", "Hidden=true", "Terminal=true", "Type=Link"] {
+            assert!(parse("x", &format!("[Desktop Entry]\nName=X\nExec=x\n{skip}\n"), Path::new("/")).is_none(), "{skip}");
+        }
+        assert!(parse("x", "[Desktop Entry]\nName=X\n", Path::new("/")).is_none(), "no Exec");
+        assert_eq!(parse("x", "[Desktop Entry]\nExec=x\nIcon=x\n", Path::new("/")).unwrap().icon, None, "icon names are not paths");
+    }
+
+    #[test]
+    fn exec_lines_split_like_the_spec() {
+        assert_eq!(split_exec("/usr/bin/sudo -n -- /usr/bin/app"), vec!["/usr/bin/sudo", "-n", "--", "/usr/bin/app"]);
+        assert_eq!(split_exec(r#"sh -c "echo \"hi there\"" %f"#), vec!["sh", "-c", "echo \"hi there\""]);
+        assert_eq!(split_exec("app 100%% %u"), vec!["app", "100%"]);
+        assert_eq!(split_exec(r#"app "" x"#), vec!["app", "x"]);
+        assert!(split_exec("   ").is_empty());
+    }
+
+    #[test]
+    fn the_first_folder_wins_and_apps_come_in_install_order() {
+        let root = std::env::temp_dir().join(format!("pupinui-reg-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("rftool.desktop"), "[Desktop Entry]\nName=RFtool native\nExec=x\n").unwrap();
+        std::fs::write(b.join("rftool.desktop"), RFTOOL).unwrap();
+        std::fs::write(b.join("alpha.desktop"), "[Desktop Entry]\nName=Alpha\nExec=y\n").unwrap();
+        std::fs::write(b.join("vim.desktop.temple"), "[Desktop Entry]\nName=Vim\nExec=vim\n").unwrap();
+        let at = |p: PathBuf, secs: u64| std::fs::File::options().write(true).open(p).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+        at(a.join("rftool.desktop"), 1000);
+        at(b.join("alpha.desktop"), 2000);
+        let apps = scan(&[Source::native(&a), Source::native(&b)]);
+        let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["RFtool native", "Alpha"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
