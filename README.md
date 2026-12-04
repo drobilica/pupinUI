@@ -67,7 +67,8 @@ clock (updated once a minute, only while the screen is on) and the battery. Date
 |---|---|
 | arrows (Fn+F X Z C) | move |
 | Enter | open |
-| Esc | back; on Home, clears the jump text, else opens the power menu |
+| Esc | back; on Home, clears the jump text, else opens the menu: Lock, Power off, Reboot |
+| hold Tab | lock the screen; hold again to unlock. While locked only Fn keys work |
 | 4-8 | softkeys under the screen |
 | a-z on Home | jump to a name (Shift for F X Z C) |
 | Fn+H | key help |

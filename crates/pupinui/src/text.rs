@@ -36,6 +36,8 @@ pub const NOTE_SCREEN_OFF: &str = "Dims first, off 10 s later.";
 
 pub const POWER_OFF: &str = "Power off";
 pub const REBOOT: &str = "Reboot";
+pub const LOCK: &str = "Lock";
+pub const UNLOCK_HINT: &str = "Hold TAB to unlock";
 pub const POWERING_OFF: &str = "Powering off…";
 pub const REBOOTING: &str = "Rebooting…";
 
@@ -69,7 +71,7 @@ pub const LOW_BATTERY_BODY: &str = "Plug in the charger to stay on.";
 pub const HELP_MOVE: &str = "move";
 pub const HELP_OPEN: &str = "open";
 pub const HELP_TYPE: &str = "jump; F Z X C with Shift";
-pub const HELP_POWER: &str = "power menu";
+pub const HELP_POWER: &str = "lock, power menu";
 pub const HELP_BACK: &str = "back";
 pub const HELP_CHANGE: &str = "change value";
 pub const HELP_VOLUME: &str = "volume, mute";

@@ -16,6 +16,7 @@ pub enum Key {
     VolumeDown,
     Mute,
     Screenshot,
+    Lock,
     Char(char),
 }
 
@@ -36,6 +37,7 @@ impl Key {
             Key::VolumeDown => "volume-down".into(),
             Key::Mute => "mute".into(),
             Key::Screenshot => "screenshot".into(),
+            Key::Lock => "lock".into(),
             Key::Char(c) => format!("char:{c}"),
         }
     }
@@ -58,6 +60,7 @@ impl Key {
             "volume-down" => Key::VolumeDown,
             "mute" => Key::Mute,
             "screenshot" => Key::Screenshot,
+            "lock" => Key::Lock,
             other => {
                 let ch = other.strip_prefix("char:").unwrap_or(other);
                 let mut it = ch.chars();

@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 pub const REPEAT_DELAY: Duration = Duration::from_millis(350);
 pub const REPEAT_EVERY: Duration = Duration::from_millis(70);
 pub const REPEAT_MAX: Duration = Duration::from_secs(10);
+pub const LOCK_HOLD: Duration = Duration::from_millis(700);
+const TAB: u16 = 15;
 const EVENT_SIZE: usize = 24;
 const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
 
@@ -23,6 +25,7 @@ pub struct Keyboard {
     buf: Vec<u8>,
     held: Option<(u16, Key, Instant)>,
     repeat_at: Option<Instant>,
+    tab: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +55,7 @@ impl Keyboard {
     }
 
     fn from_file(file: File) -> Keyboard {
-        Keyboard { file, shift: false, buf: Vec::new(), held: None, repeat_at: None }
+        Keyboard { file, shift: false, buf: Vec::new(), held: None, repeat_at: None, tab: None }
     }
 
     /// The held key stops repeating until it is pressed again.
@@ -76,12 +79,18 @@ impl Keyboard {
         self.buf.clear();
         self.held = None;
         self.repeat_at = None;
+        self.tab = None;
         self.shift = false;
     }
 
-    /// When a held key next repeats; the keyboard has no autorepeat of its own.
+    /// When a held key next repeats or a held Tab locks; the keyboard has no autorepeat of
+    /// its own.
     pub fn repeat_at(&self) -> Option<Instant> {
-        self.repeat_at
+        let lock = self.tab.map(|t| t + LOCK_HOLD);
+        match (self.repeat_at, lock) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Keys pressed since the last call, and a repeat of the held key when it is due. A key
@@ -102,6 +111,12 @@ impl Keyboard {
                 keys.push(Press { key, repeat: false });
             }
         }
+        if let Some(t) = self.tab
+            && now >= t + LOCK_HOLD
+        {
+            self.tab = None;
+            keys.push(Press { key: Key::Lock, repeat: false });
+        }
         if let (Some((_, key, since)), Some(at)) = (self.held, self.repeat_at)
             && now >= at
         {
@@ -117,6 +132,12 @@ impl Keyboard {
 
     fn event(&mut self, kind: u16, code: u16, value: i32, now: Instant) -> Option<Key> {
         if kind != 1 {
+            return None;
+        }
+        if code == TAB {
+            if value != 2 {
+                self.tab = (value == 1).then_some(now);
+            }
             return None;
         }
         if code == 42 || code == 54 {
@@ -222,5 +243,20 @@ mod tests {
         kb.event(1, 103, 1, t0 + REPEAT_MAX);
         kb.cancel_repeat();
         assert!(kb.read(t0 + REPEAT_MAX + REPEAT_DELAY).is_empty());
+    }
+
+    #[test]
+    fn holding_tab_locks_once() {
+        let mut kb = Keyboard::from_file(File::open("/dev/null").unwrap());
+        let t0 = Instant::now();
+        assert_eq!(kb.event(1, TAB, 1, t0), None);
+        assert_eq!(kb.repeat_at(), Some(t0 + LOCK_HOLD));
+        assert!(kb.read(t0 + LOCK_HOLD / 2).is_empty());
+        assert_eq!(kb.read(t0 + LOCK_HOLD), vec![Press { key: Key::Lock, repeat: false }]);
+        assert!(kb.read(t0 + LOCK_HOLD * 3).is_empty(), "once per hold");
+        kb.event(1, TAB, 0, t0 + LOCK_HOLD * 3);
+        kb.event(1, TAB, 1, t0 + LOCK_HOLD * 4);
+        kb.event(1, TAB, 0, t0 + LOCK_HOLD * 4 + LOCK_HOLD / 2);
+        assert!(kb.read(t0 + LOCK_HOLD * 6).is_empty(), "a short press does nothing");
     }
 }

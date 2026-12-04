@@ -51,6 +51,7 @@ const FORGET_KEY: Key = Key::Char('\u{14}');
 const PROMPT_CHOICES: usize = 3;
 const PROMPT_DENY: usize = 2;
 const ICON: usize = 64;
+const POWER_ROWS: [&str; 3] = [text::LOCK, text::POWER_OFF, text::REBOOT];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Light {
@@ -101,6 +102,7 @@ enum Screen {
     Page { page: Page, sel: usize },
     Countdown { until: Instant },
     Stopping { power: Power, since: Instant },
+    Locked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1179,7 +1181,18 @@ impl App {
                 self.shot = true;
                 return;
             }
+            Key::Lock => {
+                if self.top() == Screen::Locked {
+                    self.pop();
+                } else {
+                    self.lock();
+                }
+                return;
+            }
             _ => {}
+        }
+        if self.top() == Screen::Locked {
+            return;
         }
         if self.prompt().is_some() {
             self.help = false;
@@ -1267,7 +1280,7 @@ impl App {
             }
             Screen::Page { page: Page::WifiPassword, .. } => self.password_key(k, now),
             Screen::Page { page, sel } => self.page_key(page, sel, k.letter_arrows(), now),
-            Screen::Countdown { .. } | Screen::Stopping { .. } => {}
+            Screen::Countdown { .. } | Screen::Stopping { .. } | Screen::Locked => {}
         }
     }
 
@@ -1375,7 +1388,7 @@ impl App {
         }
         let rows = match page {
             Page::Display => DISPLAY_OPTS.len(),
-            Page::Power => 2,
+            Page::Power => POWER_ROWS.len(),
             Page::Developer => 2,
             Page::Computers => self.computers.len(),
             Page::Updates => self.upd_actions().len(),
@@ -1445,8 +1458,12 @@ impl App {
                 self.adb_refresh(true);
             }
             Page::Computers if matches!(k, Key::Enter | Key::Right) => self.stack.push(Screen::Page { page: Page::Revoke(sel.min(rows - 1)), sel: 0 }),
+            Page::Power if sel == 0 && matches!(k, Key::Enter | Key::Right) => {
+                self.pop();
+                self.lock();
+            }
             Page::Power if matches!(k, Key::Enter | Key::Right) => {
-                self.request_power(if sel == 0 { Power::Off } else { Power::Reboot }, now);
+                self.request_power(if sel == 1 { Power::Off } else { Power::Reboot }, now);
             }
             Page::Updates if matches!(k, Key::Enter | Key::Right) => {
                 if let Some(&(_, _, a)) = self.upd_actions().get(sel) {
@@ -1495,7 +1512,8 @@ impl App {
             },
             Screen::Page { page: Page::BtForget, .. } => vec![BACK, danger(text::FORGET, Key::Enter)],
             Screen::Page { page: Page::WifiForget, .. } => vec![BACK, danger(text::FORGET, Key::Enter)],
-            Screen::Page { page: Page::Power, sel } => vec![BACK, danger(if sel == 0 { text::POWER_OFF } else { text::REBOOT }, Key::Enter)],
+            Screen::Page { page: Page::Power, sel: 0 } => vec![BACK, soft(text::LOCK, Key::Enter)],
+            Screen::Page { page: Page::Power, sel } => vec![BACK, danger(POWER_ROWS[sel.min(POWER_ROWS.len() - 1)], Key::Enter)],
             Screen::Page { page: Page::Developer, sel } => vec![BACK, soft(if sel == 0 { text::CHANGE } else { text::OPEN }, Key::Enter)],
             Screen::Page { page: Page::Updates, sel } => match self.upd_actions().get(sel).map(|a| a.2) {
                 Some(UpdAction::Check) => vec![BACK, soft(text::CHECK, Key::Enter)],
@@ -1507,7 +1525,7 @@ impl App {
             Screen::Page { page: Page::Computers, .. } if !self.computers.is_empty() => vec![BACK, danger(text::REVOKE, Key::Enter)],
             Screen::Page { page: Page::Revoke(_), .. } => vec![BACK, danger(text::REVOKE, Key::Enter)],
             Screen::Page { .. } => vec![BACK],
-            Screen::Countdown { .. } | Screen::Stopping { .. } => vec![],
+            Screen::Countdown { .. } | Screen::Stopping { .. } | Screen::Locked => vec![],
         }
     }
 
@@ -1548,6 +1566,7 @@ impl App {
                 Screen::Settings { sel } => self.draw_settings(c, th, sel),
                 Screen::Page { page, sel } => self.draw_page(c, th, page, sel),
                 Screen::Countdown { until } => self.draw_countdown(c, th, until),
+                Screen::Locked => self.draw_locked(c, th),
                 Screen::Stopping { power: p, .. } => {
                     self.bar(c, &[text::POWER]);
                     ui::center_line(c, IN_Y + IN_H / 2 - CELL_H / 2, if p == Power::Off { text::POWERING_OFF } else { text::REBOOTING }, th.text);
@@ -1722,8 +1741,8 @@ impl App {
                 f.draw(c, IN_X, IN_Y + IN_H - CELL_H, DISPLAY_OPTS[sel.min(DISPLAY_OPTS.len() - 1)].1, th.dim);
             }
             Page::Power => {
-                let rows = [Row { label: text::POWER_OFF, right: "", right_tone: Tone::Dim }, Row { label: text::REBOOT, right: "", right_tone: Tone::Dim }];
-                ui::list(c, th, IN_X, IN_Y, IN_W, 2, &rows, sel);
+                let rows: Vec<Row> = POWER_ROWS.iter().map(|l| Row { label: l, right: "", right_tone: Tone::Dim }).collect();
+                ui::list(c, th, IN_X, IN_Y, IN_W, rows.len(), &rows, sel);
             }
             Page::Battery => match &self.battery {
                 None => ui::message(c, th, IN_Y, text::NO_BATTERY, &[]),
@@ -1941,6 +1960,23 @@ impl App {
         let rows = [text::ALLOW_ONCE, text::ALWAYS_ALLOW, text::DENY].map(|label| Row { label, right: "", right_tone: Tone::Dim });
         ui::list(c, th, IN_X, IN_Y + 3 * CELL_H + CELL_H / 2, IN_W, rows.len(), &rows, self.prompt_sel);
         ui::softkey_bar(c, th, &self.softkeys());
+    }
+
+    fn draw_locked(&self, c: &mut Canvas, th: &Theme) {
+        c.clear(th.bg);
+        let big = &fonts().l;
+        big.draw(c, (W - big.width(&self.clock)) / 2, 36, &self.clock, th.hero);
+        let date = clock::date(&clock::now(), &clock::time_locale());
+        ui::center_line(c, 80, &date, th.text);
+        if let Some(b) = &self.battery {
+            ui::center_line(c, 80 + CELL_H, &format!("{}%", b.pct), th.dim);
+        }
+        ui::center_line(c, 146, text::UNLOCK_HINT, th.dim);
+    }
+
+    fn lock(&mut self) {
+        self.help = false;
+        self.stack.push(Screen::Locked);
     }
 
     fn draw_countdown(&self, c: &mut Canvas, th: &Theme, until: Instant) {
@@ -2307,10 +2343,32 @@ mod tests {
     }
 
     #[test]
+    fn lock_ignores_keys_until_tab_is_held_again() {
+        let mut t = setup("lock", &["Radio"]);
+        let t0 = t.t0;
+        t.app.key(Key::Esc, t0);
+        t.app.key(Key::Enter, t0);
+        assert_eq!(t.app.top(), Screen::Locked, "Lock is first in the power menu");
+        assert!(screen_text(&t.app).contains(text::UNLOCK_HINT));
+        for k in [Key::Enter, Key::Esc, Key::Char('r'), Key::Down, Key::Help] {
+            t.app.key(k, t0);
+        }
+        assert_eq!(t.app.top(), Screen::Locked);
+        t.app.key(Key::Lock, t0);
+        assert_eq!(t.app.top(), Screen::Home);
+        t.app.key(Key::Enter, t0);
+        t.app.key(Key::Lock, t0);
+        assert_eq!(t.app.top(), Screen::Locked, "holding Tab locks from anywhere");
+        t.app.key(Key::Lock, t0);
+        assert!(matches!(t.app.top(), Screen::Settings { .. }), "and unlocks back to where it was");
+    }
+
+    #[test]
     fn a_power_off_that_never_happens_returns_home() {
         let mut t = setup("stuck", &[]);
         let t0 = t.t0;
         t.app.key(Key::Esc, t0);
+        t.app.key(Key::Down, t0);
         t.app.key(Key::Enter, t0);
         assert_eq!(t.app.power.take(), Some(Power::Off));
         assert_eq!(t.app.next_deadline(t0).map(|d| d <= t0 + STOP_TIMEOUT), Some(true));
