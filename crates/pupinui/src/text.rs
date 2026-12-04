@@ -226,3 +226,52 @@ pub fn not_available(name: &str) -> String {
 pub fn tool_missing(tool: &str) -> String {
     format!("{tool} is not installed.")
 }
+
+pub const NO_WIFI_DEVICE: &str = "no Wi-Fi device";
+pub const NO_WIFI: &str = "No Wi-Fi.";
+pub const NO_NETWORKS: &str = "No networks found.";
+pub const WIFI_IS_OFF: &str = "Wi-Fi is off.";
+pub const NOT_CONNECTED: &str = "Not connected.";
+pub const CONNECTED: &str = "Connected";
+pub const SCAN: &str = "Scan";
+pub const CONNECT: &str = "Connect";
+pub const FORGET: &str = "Forget";
+pub const SCANNING: &str = "Scanning…";
+pub const TURNING_ON: &str = "Turning on…";
+pub const TURNING_OFF: &str = "Turning off…";
+pub const PASSWORD_HINT: [&str; 2] = ["Enter connects, Esc cancels.", "8 to 63 characters."];
+pub const PASSWORD_SHORT: &str = "At least 8 characters";
+pub const FORGET_BODY: [&str; 2] = ["It needs its password again", "the next time."];
+pub const HELP_ON_OFF: &str = "on/off (top row)";
+pub const HELP_CONNECT: &str = "connect";
+pub const HELP_SCAN_FORGET: &str = "scan or forget";
+pub const HELP_TYPE_PW: &str = "type the password";
+pub const HELP_DELETE: &str = "delete a character";
+pub const HELP_CANCEL: &str = "cancel";
+
+pub fn connecting(name: &str) -> String {
+    format!("Connecting to {name}…")
+}
+
+pub fn password_for(ssid: &str) -> String {
+    format!("Password for {ssid}")
+}
+
+pub fn forget_title(name: &str) -> String {
+    format!("Forget {name}?")
+}
+
+pub fn forgot(name: &str) -> String {
+    format!("Forgot {name}")
+}
+
+pub fn wifi_failed(e: &dyn std::fmt::Display) -> String {
+    format!("Wi-Fi: {e}")
+}
+
+pub fn wifi_status(ssid: &str, signal: u8, ip: Option<&str>) -> String {
+    match ip {
+        Some(ip) => format!("{ssid}  {signal}%  {ip}"),
+        None => format!("{ssid}  {signal}%"),
+    }
+}

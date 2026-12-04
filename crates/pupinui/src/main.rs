@@ -18,6 +18,7 @@ mod sound;
 mod status;
 mod text;
 mod updates;
+mod wifi;
 
 pub const BRIDGE_PORT: u16 = 7879;
 pub const BRIDGE_MAGIC: &str = "pupinui";

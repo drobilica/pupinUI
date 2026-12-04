@@ -42,6 +42,18 @@ impl Tool {
         Tool { argv: vec![path.into()] }
     }
 
+    /// A sample script with its state kept under `dir`, through `env`.
+    #[cfg(test)]
+    pub fn fake(script: &str, var: &str, dir: &Path) -> Tool {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join(script);
+        Tool { argv: vec!["env".into(), format!("{var}={}", dir.display()).into(), path.into()] }
+    }
+
+    /// The same tool through `sudo -n`.
+    pub fn sudo(&self) -> Tool {
+        Tool { argv: ["sudo".into(), "-n".into()].into_iter().chain(self.argv.iter().cloned()).collect() }
+    }
+
     pub fn run(&self, args: &[&str], wait: Duration) -> io::Result<String> {
         self.talk(args, wait, None)
     }

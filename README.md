@@ -8,8 +8,8 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 
 > **Status:** phase A works on the device: the home screen (Grid and Carousel), Settings
 > (Display, Battery, Power, About, Developer with USB debugging), launching apps,
-> screen-off and low battery. Settings → Updates and Sound are done but not yet tried on
-> the device. Wi-Fi, Bluetooth and the Terminal say *coming*.
+> screen-off and low battery. Settings → Updates, Sound and Wi-Fi are done but not yet
+> tried on the device. Bluetooth and the Terminal say *coming*.
 
 ## Design
 
@@ -113,6 +113,17 @@ page says *not available*. `$PUPINUI_WPCTL` overrides the command; the simulator
 
 Commands never run on the UI thread: each backend has one worker thread that runs its
 requests in order, each with a time limit, and wakes the main loop when it is done.
+
+## Wi-Fi
+
+*Settings → Wi-Fi* turns Wi-Fi on and off, shows the current network with its signal and
+address, and lists the networks nearby (*Scan*, key 6, looks again). Enter connects: saved
+and open networks at once, others after typing the password (every key types, numbers too;
+Esc cancels). *Forget* deletes a saved network after a confirmation. It runs `nmcli -t`
+(`radio wifi`, `device`, `device wifi list`, `connection show`, `device wifi connect`,
+`connection up`, `connection delete`); a change polkit refuses is tried once more through
+`sudo -n nmcli`. Without `nmcli` the page says *not available*. `$PUPINUI_NMCLI` overrides
+the command; the simulator uses `samples/fake-nmcli`.
 
 ## USB debugging
 

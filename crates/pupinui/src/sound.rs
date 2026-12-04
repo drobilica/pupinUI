@@ -109,13 +109,8 @@ mod tests {
     fn the_fake_wpctl_keeps_its_state() {
         let dir = std::env::temp_dir().join(format!("pupinui-fake-wpctl-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/fake-wpctl");
-        let t = Tool::at("env");
-        let w = |args: &[&str]| {
-            let mut a = vec![format!("PUPINUI_FAKE_WPCTL={}", dir.display()), script.display().to_string()];
-            a.extend(args.iter().map(|s| s.to_string()));
-            t.run(&a.iter().map(String::as_str).collect::<Vec<_>>(), WAIT).unwrap()
-        };
+        let t = Tool::fake("fake-wpctl", "PUPINUI_FAKE_WPCTL", &dir);
+        let w = |args: &[&str]| t.run(args, WAIT).unwrap();
         assert_eq!(parse_volume(&w(&["get-volume", SINK])), Some((60, false)));
         w(&["set-volume", "-l", "1.0", SINK, "5%+"]);
         w(&["set-mute", SINK, "toggle"]);

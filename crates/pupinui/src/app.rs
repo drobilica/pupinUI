@@ -7,6 +7,7 @@ use crate::probes::{About, Bt, Wifi};
 use crate::registry::{self, Source};
 use crate::settings::{self, Layout, Settings};
 use crate::sound::{self, Sound};
+use crate::wifi;
 use crate::status::{self, Change, Dirs};
 use crate::updates::{self, Updates};
 use crate::jobs::{Wake, Worker};
@@ -44,6 +45,8 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const MOVE_KEY: Key = Key::Char('\u{10}');
 const ONCE_KEY: Key = Key::Char('\u{11}');
 const ALWAYS_KEY: Key = Key::Char('\u{12}');
+const SCAN_KEY: Key = Key::Char('\u{13}');
+const FORGET_KEY: Key = Key::Char('\u{14}');
 const PROMPT_CHOICES: usize = 3;
 const PROMPT_DENY: usize = 2;
 const ICON: usize = 64;
@@ -72,6 +75,9 @@ enum Page {
     Revoke(usize),
     Updates,
     Sound,
+    Wifi,
+    WifiPassword,
+    WifiForget,
     Coming(&'static str),
     /// The tool behind the page is not installed.
     Missing(&'static str),
@@ -206,6 +212,14 @@ pub struct App {
     sound: Option<Worker<sound::Ask, sound::Reply>>,
     snd: Option<sound::State>,
     snd_err: Option<String>,
+    wlan_jobs: Option<Worker<wifi::Act, wifi::Reply>>,
+    wlan: Option<wifi::State>,
+    wlan_err: Option<String>,
+    /// What the Wi-Fi worker is doing, while it works.
+    wlan_doing: Option<String>,
+    /// The network the password or forget page is about.
+    wlan_target: Option<wifi::Network>,
+    password: String,
     /// The home screen should end, so that systemd starts the newly installed version.
     pub restart: bool,
     adb_status: adb::Status,
@@ -235,6 +249,7 @@ pub struct Config {
     /// Settings → Updates, offered only with a helper.
     pub updates: Option<Box<dyn Updates>>,
     pub sound: Option<Box<dyn Sound>>,
+    pub wifi: Option<Box<dyn wifi::Backend>>,
     /// Wakes the main loop when a background command finishes.
     pub wake: Wake,
 }
@@ -281,6 +296,12 @@ impl App {
             sound: cfg.sound.map(|s| sound::worker(s, cfg.wake.clone())),
             snd: None,
             snd_err: None,
+            wlan_jobs: cfg.wifi.map(|b| wifi::worker(b, cfg.wake.clone())),
+            wlan: None,
+            wlan_err: None,
+            wlan_doing: None,
+            wlan_target: None,
+            password: String::new(),
             restart: false,
             adb_status: adb::Status::default(),
             computers: Vec::new(),
@@ -348,16 +369,116 @@ impl App {
         self.dirty = true;
     }
 
+    fn wlan_send(&mut self, act: wifi::Act) {
+        let Some(w) = &mut self.wlan_jobs else { return };
+        match &act {
+            wifi::Act::Scan => self.wlan_doing = Some(text::SCANNING.into()),
+            wifi::Act::Radio(on) => self.wlan_doing = Some((if *on { text::TURNING_ON } else { text::TURNING_OFF }).into()),
+            wifi::Act::Connect(n, _) => self.wlan_doing = Some(text::connecting(&n.ssid)),
+            wifi::Act::Read | wifi::Act::Forget(_) => {}
+        }
+        w.send(act);
+        self.dirty = true;
+    }
+
+    fn wlan_rows(&self) -> usize {
+        match &self.wlan {
+            Some(s) if s.radio => 1 + s.networks.len(),
+            Some(_) => 1,
+            None => 0,
+        }
+    }
+
+    /// The network on row `sel` of the Wi-Fi page; row 0 is the on/off switch.
+    fn wlan_net(&self, sel: usize) -> Option<&wifi::Network> {
+        let s = self.wlan.as_ref().filter(|s| s.radio)?;
+        s.networks.get(sel.checked_sub(1)?)
+    }
+
+    fn wlan_reply(&mut self, r: wifi::Reply, now: Instant) {
+        match (&r.result, &r.done) {
+            (Err(e), _) => self.toast(text::wifi_failed(e), true, now),
+            (Ok(()), wifi::Done::Connected(ssid)) => self.toast(text::wifi_connected(ssid), false, now),
+            (Ok(()), wifi::Done::Forgot(ssid)) => self.toast(text::forgot(ssid), false, now),
+            _ => {}
+        }
+        let page = match self.top() {
+            Screen::Page { page: Page::Wifi, sel } => Some(sel),
+            _ => None,
+        };
+        let picked = page.and_then(|sel| self.wlan_net(sel)).map(|n| n.ssid.clone());
+        match r.state {
+            Ok(s) => {
+                self.wlan = Some(s);
+                self.wlan_err = None;
+            }
+            Err(e) => {
+                eprintln!("pupinui: wifi: {e}");
+                self.wlan = None;
+                self.wlan_err = Some(e);
+            }
+        }
+        if let Some(sel) = page {
+            let found = picked.and_then(|p| self.wlan.as_ref()?.networks.iter().position(|n| n.ssid == p)).map(|i| i + 1);
+            let sel = found.unwrap_or(sel).min(self.wlan_rows().saturating_sub(1));
+            self.set_top(Screen::Page { page: Page::Wifi, sel });
+        }
+        self.wifi = self.probe.wifi();
+        self.dirty = true;
+    }
+
+    fn wlan_pick(&mut self, sel: usize, now: Instant) {
+        let Some(n) = self.wlan_net(sel).cloned() else { return };
+        if n.active {
+            self.toast(text::wifi_connected(&n.ssid), false, now);
+        } else if n.saved.is_some() || !n.secure {
+            self.wlan_send(wifi::Act::Connect(n, None));
+        } else {
+            self.wlan_target = Some(n);
+            self.password.clear();
+            self.stack.push(Screen::Page { page: Page::WifiPassword, sel: 0 });
+        }
+    }
+
+    /// Typing on the password page: every character key types, digits too.
+    fn password_key(&mut self, k: Key, now: Instant) {
+        match k {
+            Key::Esc => {
+                self.password.clear();
+                self.wlan_target = None;
+                self.pop();
+            }
+            Key::Back => _ = self.password.pop(),
+            Key::Enter if self.password.chars().count() < 8 => self.toast(text::PASSWORD_SHORT, true, now),
+            Key::Enter => {
+                let pw = std::mem::take(&mut self.password);
+                self.pop();
+                if let Some(n) = self.wlan_target.take() {
+                    self.wlan_send(wifi::Act::Connect(n, Some(pw)));
+                }
+            }
+            Key::Char(c) if !c.is_control() && self.password.chars().count() < 63 => self.password.push(c),
+            _ => {}
+        }
+    }
+
     /// Answers from background commands.
     fn take_jobs(&mut self, now: Instant) {
         for r in self.sound.as_mut().map(Worker::take).unwrap_or_default() {
             self.sound_reply(r, now);
         }
+        for r in self.wlan_jobs.as_mut().map(Worker::take).unwrap_or_default() {
+            self.wlan_reply(r, now);
+        }
+        if self.wlan_doing.is_some() && !self.wlan_jobs.as_ref().is_some_and(Worker::busy) {
+            self.wlan_doing = None;
+            self.dirty = true;
+        }
     }
 
     #[cfg(test)]
     fn jobs_busy(&self) -> bool {
-        self.sound.as_ref().is_some_and(Worker::busy)
+        self.sound.as_ref().is_some_and(Worker::busy) || self.wlan_jobs.as_ref().is_some_and(Worker::busy)
     }
 
     fn upd_page_open(&self) -> bool {
@@ -563,6 +684,9 @@ impl App {
         for c in v.iter_mut() {
             if c.1 == Page::Sound && self.sound.is_none() {
                 c.1 = Page::Missing(text::SOUND);
+            }
+            if c.1 == Page::Wifi && self.wlan_jobs.is_none() {
+                c.1 = Page::Missing(text::WIFI);
             }
         }
         if self.adb.is_some() {
@@ -1016,11 +1140,15 @@ impl App {
                         if page == Page::Sound {
                             self.sound_send(sound::Act::Read, false, now);
                         }
+                        if page == Page::Wifi {
+                            self.wlan_send(wifi::Act::Read);
+                        }
                     }
                     Key::Esc | Key::Left => self.pop(),
                     _ => {}
                 }
             }
+            Screen::Page { page: Page::WifiPassword, .. } => self.password_key(k, now),
             Screen::Page { page, sel } => self.page_key(page, sel, k.letter_arrows(), now),
             Screen::Countdown { .. } | Screen::Stopping { .. } => {}
         }
@@ -1101,6 +1229,19 @@ impl App {
     }
 
     fn page_key(&mut self, page: Page, sel: usize, k: Key, now: Instant) {
+        if page == Page::WifiForget {
+            match k {
+                Key::Enter | Key::Right => {
+                    if let Some(n) = self.wlan_target.take() {
+                        self.wlan_send(wifi::Act::Forget(n));
+                    }
+                    self.pop();
+                }
+                Key::Esc | Key::Left => self.pop(),
+                _ => {}
+            }
+            return;
+        }
         if let Page::Revoke(i) = page {
             match k {
                 Key::Enter | Key::Right => {
@@ -1119,6 +1260,7 @@ impl App {
             Page::Computers => self.computers.len(),
             Page::Updates => self.upd_actions().len(),
             Page::Sound if self.snd.is_some() => 2,
+            Page::Wifi => self.wlan_rows(),
             _ => 0,
         };
         match k {
@@ -1149,6 +1291,19 @@ impl App {
             Page::Sound if matches!(k, Key::Left | Key::Right | Key::Enter) => {
                 let act = if sel == 0 { sound::Act::Step(k != Key::Left) } else { sound::Act::Mute };
                 self.sound_send(act, false, now);
+            }
+            Page::Wifi if k == SCAN_KEY => self.wlan_send(wifi::Act::Scan),
+            Page::Wifi if sel == 0 && matches!(k, Key::Left | Key::Right | Key::Enter) => {
+                if let Some(on) = self.wlan.as_ref().map(|s| !s.radio) {
+                    self.wlan_send(wifi::Act::Radio(on));
+                }
+            }
+            Page::Wifi if matches!(k, Key::Enter | Key::Right) => self.wlan_pick(sel, now),
+            Page::Wifi if k == FORGET_KEY => {
+                if let Some(n) = self.wlan_net(sel).filter(|n| n.saved.is_some()).cloned() {
+                    self.wlan_target = Some(n);
+                    self.stack.push(Screen::Page { page: Page::WifiForget, sel: 0 });
+                }
             }
             Page::Developer if sel == 0 && matches!(k, Key::Left | Key::Right | Key::Enter) => self.adb_toggle(now),
             Page::Developer if matches!(k, Key::Enter | Key::Right) => {
@@ -1181,6 +1336,19 @@ impl App {
             Screen::Settings { .. } => vec![BACK, soft(text::OPEN, Key::Enter)],
             Screen::Page { page: Page::Display, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::Sound, .. } if self.snd.is_some() => vec![BACK, soft(text::CHANGE, Key::Right)],
+            Screen::Page { page: Page::Wifi, sel } => match (sel, &self.wlan) {
+                (_, None) => vec![BACK],
+                (0, Some(s)) if s.radio => vec![BACK, soft(text::SCAN, SCAN_KEY), soft(text::CHANGE, Key::Right)],
+                (0, Some(_)) => vec![BACK, soft(text::CHANGE, Key::Right)],
+                _ => match self.wlan_net(sel) {
+                    Some(n) if n.active => vec![BACK, danger(text::FORGET, FORGET_KEY), soft(text::SCAN, SCAN_KEY)],
+                    Some(n) if n.saved.is_some() => vec![BACK, danger(text::FORGET, FORGET_KEY), soft(text::CONNECT, Key::Enter)],
+                    Some(_) => vec![BACK, soft(text::SCAN, SCAN_KEY), soft(text::CONNECT, Key::Enter)],
+                    None => vec![BACK],
+                },
+            },
+            Screen::Page { page: Page::WifiPassword, .. } => vec![],
+            Screen::Page { page: Page::WifiForget, .. } => vec![BACK, danger(text::FORGET, Key::Enter)],
             Screen::Page { page: Page::Power, sel } => vec![BACK, danger(if sel == 0 { text::POWER_OFF } else { text::REBOOT }, Key::Enter)],
             Screen::Page { page: Page::Developer, sel } => vec![BACK, soft(if sel == 0 { text::CHANGE } else { text::OPEN }, Key::Enter)],
             Screen::Page { page: Page::Updates, sel } => match self.upd_actions().get(sel).map(|a| a.2) {
@@ -1201,6 +1369,8 @@ impl App {
         let mut keys = match self.top() {
             Screen::Home => vec![("←↑↓→", text::HELP_MOVE), ("ENT 7-8", text::HELP_OPEN), ("a-z", text::HELP_TYPE), ("6", text::HELP_REORDER), ("ESC", text::HELP_POWER)],
             Screen::Page { page: Page::Display | Page::Sound, .. } => vec![("↑↓", text::HELP_MOVE), ("← → 7-8", text::HELP_CHANGE), ("ESC 4-5", text::HELP_BACK)],
+            Screen::Page { page: Page::Wifi, .. } => vec![("↑↓", text::HELP_MOVE), ("← →", text::HELP_ON_OFF), ("ENT 7-8", text::HELP_CONNECT), ("6", text::HELP_SCAN_FORGET), ("ESC 4-5", text::HELP_BACK)],
+            Screen::Page { page: Page::WifiPassword, .. } => vec![("a-z 0-9", text::HELP_TYPE_PW), ("BACK", text::HELP_DELETE), ("ENT", text::HELP_CONNECT), ("ESC", text::HELP_CANCEL)],
             _ => vec![("↑↓", text::HELP_MOVE), ("ENT", text::HELP_OPEN), ("ESC 4-5", text::HELP_BACK)],
         };
         keys.push(("Fn+U Fn+I", text::HELP_BRIGHT));
@@ -1337,6 +1507,13 @@ impl App {
             Page::Developer => (text::OFF.into(), Tone::Dim),
             Page::Coming(_) => (text::COMING.into(), Tone::Dim),
             Page::Missing(_) => (text::NOT_AVAILABLE.into(), Tone::Dim),
+            Page::Wifi => match &self.wifi {
+                Wifi::Connected(s) => (s.clone(), Tone::Live),
+                Wifi::On => (text::WIFI_ON.into(), Tone::Dim),
+                Wifi::Off => (text::OFF.into(), Tone::Dim),
+                Wifi::None => (String::new(), Tone::Dim),
+            },
+            Page::WifiPassword | Page::WifiForget => (String::new(), Tone::Dim),
             Page::Sound => match &self.snd {
                 Some(s) if s.muted => (text::MUTED.into(), Tone::Live),
                 Some(s) => (format!("{}%", s.pct), Tone::Live),
@@ -1378,6 +1555,7 @@ impl App {
         let name = self.categories().iter().find(|(_, p)| *p == page).map_or(text::TERMINAL, |(n, _)| n);
         let crumbs: Vec<&str> = match page {
             Page::Computers | Page::Revoke(_) => vec![text::SETTINGS, text::DEVELOPER, text::COMPUTERS],
+            Page::WifiPassword | Page::WifiForget => vec![text::SETTINGS, text::WIFI],
             _ if page == Page::Coming(text::TERMINAL) => vec![text::TERMINAL],
             _ => vec![text::SETTINGS, name],
         };
@@ -1484,6 +1662,22 @@ impl App {
                     f.draw(c, IN_X, IN_Y + IN_H - CELL_H, text::NOTE_SOUND, th.dim);
                 }
             },
+            Page::Wifi => self.draw_wifi(c, th, sel),
+            Page::WifiPassword => {
+                let ssid = self.wlan_target.as_ref().map_or("", |n| n.ssid.as_str());
+                f.draw(c, IN_X, IN_Y, &ui::fit_chars(&text::password_for(ssid), 38), th.text);
+                let typed: Vec<char> = self.password.chars().collect();
+                let shown: String = typed[typed.len().saturating_sub(36)..].iter().chain(['_'].iter()).collect();
+                let s = ui::select_box(c, th, IN_X, IN_Y + 2 * CELL_H, IN_W, CELL_H, true, false);
+                f.draw(c, IN_X + 4, IN_Y + 2 * CELL_H, &shown, s.fg);
+                for (i, line) in text::PASSWORD_HINT.iter().enumerate() {
+                    f.draw(c, IN_X, IN_Y + (4 + i as i32) * CELL_H, line, th.dim);
+                }
+            }
+            Page::WifiForget => {
+                let ssid = self.wlan_target.as_ref().map_or("", |n| n.ssid.as_str());
+                ui::message(c, th, IN_Y, &ui::fit_chars(&text::forget_title(ssid), 38), &text::FORGET_BODY);
+            }
             Page::Coming(what) | Page::Missing(what) => {
                 let now = match what {
                     text::WIFI => Some(match &self.wifi {
@@ -1508,6 +1702,45 @@ impl App {
                 ui::message(c, th, IN_Y, &title, &body);
             }
         }
+    }
+
+    fn draw_wifi(&self, c: &mut Canvas, th: &Theme, sel: usize) {
+        let f = &fonts().s;
+        let Some(s) = &self.wlan else {
+            return ui::message(c, th, IN_Y, text::NO_WIFI, &[&ui::fit_chars(self.wlan_err.as_deref().unwrap_or(text::READING), 38)]);
+        };
+        let toggle = format!("← {} →", if s.radio { text::ON } else { text::OFF });
+        let top = [Row { label: text::WIFI, right: &toggle, right_tone: Tone::Live }];
+        ui::list_window(c, th, IN_X, IN_Y, IN_W, 1, &top, if sel == 0 { 0 } else { usize::MAX }, 1, 0);
+        let (line, col) = match (&self.wlan_doing, s.active()) {
+            (Some(d), _) => (d.clone(), th.live),
+            _ if !s.radio => (text::WIFI_IS_OFF.into(), th.dim),
+            (None, Some(n)) => (text::wifi_status(&n.ssid, n.signal, s.ip.as_deref()), th.live),
+            (None, None) => (text::NOT_CONNECTED.into(), th.dim),
+        };
+        f.draw(c, IN_X, IN_Y + CELL_H, &ui::fit_chars(&line, 38), col);
+        if !s.radio {
+            return;
+        }
+        if s.networks.is_empty() {
+            f.draw(c, IN_X, IN_Y + 2 * CELL_H, text::NO_NETWORKS, th.dim);
+            return;
+        }
+        let rights: Vec<String> = s
+            .networks
+            .iter()
+            .map(|n| match n {
+                n if n.active => text::CONNECTED.into(),
+                n if n.saved.is_some() => format!("Saved {}%", n.signal),
+                n if !n.secure => format!("Open {}%", n.signal),
+                n => format!("{}%", n.signal),
+            })
+            .collect();
+        let rows: Vec<Row> = s.networks.iter().zip(&rights).map(|(n, r)| Row { label: &n.ssid, right: r, right_tone: if n.active { Tone::Live } else { Tone::Dim } }).collect();
+        let visible = ui::LIST_ROWS - 2;
+        let scroll = ui::list_scroll(visible, sel.saturating_sub(1));
+        let at = if sel == 0 { usize::MAX } else { sel - 1 - scroll };
+        ui::list_window(c, th, IN_X, IN_Y + 2 * CELL_H, IN_W, visible, &rows[scroll.min(rows.len())..], at, rows.len(), scroll);
     }
 
     fn draw_prompt(&self, c: &mut Canvas, th: &Theme, p: &adb::Prompt) {
@@ -1544,7 +1777,7 @@ const CATEGORIES: [(&str, Page); 8] = [
     (text::BATTERY, Page::Battery),
     (text::POWER, Page::Power),
     (text::ABOUT, Page::About),
-    (text::WIFI, Page::Coming(text::WIFI)),
+    (text::WIFI, Page::Wifi),
     (text::BLUETOOTH, Page::Coming(text::BLUETOOTH)),
     (text::SOUND, Page::Sound),
     (text::UPDATES, Page::Coming(text::UPDATES)),
@@ -1634,6 +1867,7 @@ mod tests {
             adb,
             updates: None,
             sound: None,
+            wifi: None,
             wake: crate::jobs::no_wake(),
         };
         T { app: App::new(cfg, t0), probe, root, t0 }
@@ -2197,7 +2431,7 @@ mod tests {
     #[test]
     fn help_lines_fit_the_screen() {
         let (mut t, _) = with_sound("helpfit");
-        let pages = [Page::Display, Page::Sound, Page::Power, Page::Updates, Page::Developer, Page::Coming(text::TERMINAL)];
+        let pages = [Page::Display, Page::Sound, Page::Wifi, Page::WifiPassword, Page::WifiForget, Page::Power, Page::Updates, Page::Developer, Page::Coming(text::TERMINAL)];
         let screens: Vec<Screen> = [Screen::Home, Screen::Settings { sel: 0 }].into_iter().chain(pages.iter().map(|&page| Screen::Page { page, sel: 0 })).collect();
         for s in screens {
             t.app.stack = vec![Screen::Home, s];
@@ -2226,6 +2460,192 @@ mod tests {
                 assert!(c.layout_problems().is_empty(), "{:?}\n{}", c.layout_problems(), t.app.text_dump(&c));
             }
         }
+    }
+
+    #[derive(Default)]
+    struct WifiState {
+        state: wifi::State,
+        connects: Vec<(String, Option<String>)>,
+        forgot: Vec<String>,
+        scans: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeWifi(std::sync::Arc<std::sync::Mutex<WifiState>>);
+
+    impl wifi::Backend for FakeWifi {
+        fn read(&self, scan: bool) -> std::io::Result<wifi::State> {
+            let mut s = self.0.lock().unwrap();
+            s.scans += usize::from(scan);
+            Ok(s.state.clone())
+        }
+        fn set_radio(&self, on: bool) -> std::io::Result<()> {
+            self.0.lock().unwrap().state.radio = on;
+            Ok(())
+        }
+        fn connect(&self, net: &wifi::Network, password: Option<&str>) -> std::io::Result<()> {
+            let mut s = self.0.lock().unwrap();
+            s.connects.push((net.ssid.clone(), password.map(str::to_string)));
+            if password == Some("wrongpass") {
+                return Err(std::io::Error::other("Secrets were required"));
+            }
+            for n in s.state.networks.iter_mut() {
+                n.active = n.ssid == net.ssid;
+                if n.active && n.saved.is_none() {
+                    n.saved = Some("new-uuid".into());
+                }
+            }
+            Ok(())
+        }
+        fn forget(&self, uuid: &str) -> std::io::Result<()> {
+            let mut s = self.0.lock().unwrap();
+            s.forgot.push(uuid.into());
+            for n in s.state.networks.iter_mut().filter(|n| n.saved.as_deref() == Some(uuid)) {
+                n.saved = None;
+                n.active = false;
+            }
+            Ok(())
+        }
+    }
+
+    fn net(ssid: &str, signal: u8, secure: bool, active: bool, saved: Option<&str>) -> wifi::Network {
+        wifi::Network { ssid: ssid.into(), signal, secure, active, saved: saved.map(str::to_string) }
+    }
+
+    fn with_wifi(tag: &str) -> (T, FakeWifi) {
+        let mut t = setup(tag, &["A"]);
+        let fake = FakeWifi::default();
+        fake.0.lock().unwrap().state = wifi::State {
+            radio: true,
+            device: "wlan0".into(),
+            ip: Some("192.168.1.23".into()),
+            networks: vec![net("home-ap", 70, true, true, Some("u1")), net("Office", 55, true, false, Some("u2")), net("Neighbour", 82, true, false, None), net("Cafe: Free", 40, false, false, None)],
+        };
+        t.app.wlan_jobs = Some(wifi::worker(Box::new(fake.clone()), crate::jobs::no_wake()));
+        let now = t.t0;
+        open_category(&mut t, Page::Wifi, now);
+        (t, fake)
+    }
+
+    fn select_network(t: &mut T, ssid: &str, now: Instant) {
+        let i = t.app.wlan.as_ref().unwrap().networks.iter().position(|n| n.ssid == ssid).unwrap();
+        t.app.set_top(Screen::Page { page: Page::Wifi, sel: i + 1 });
+        let _ = now;
+    }
+
+    #[test]
+    fn wifi_lists_networks_and_connects_with_a_typed_password() {
+        let (mut t, fake) = with_wifi("wifi");
+        let now = t.t0;
+        let text = screen_text(&t.app);
+        assert!(text.contains("home-ap  70%  192.168.1.23") && text.contains("Saved 55%") && text.contains("Open 40%"), "{text}");
+        select_network(&mut t, "Neighbour", now);
+        t.app.key(Key::Enter, now);
+        assert_eq!(t.app.top(), Screen::Page { page: Page::WifiPassword, sel: 0 });
+        for c in "fxzc4567".chars() {
+            t.app.key(Key::Char(c), now);
+        }
+        t.app.key(Key::Back, now);
+        t.app.key(Key::Enter, now);
+        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("8 characters")), "too short");
+        t.app.key(Key::Char('X'), now);
+        t.app.key(Key::Char('!'), now);
+        assert!(screen_text(&t.app).contains("fxzc456X!_"), "{}", screen_text(&t.app));
+        t.app.key(Key::Enter, now);
+        settle(&mut t, now);
+        assert_eq!(fake.0.lock().unwrap().connects, [("Neighbour".to_string(), Some("fxzc456X!".to_string()))]);
+        assert!(t.app.password.is_empty());
+        assert!(screen_text(&t.app).contains("Connected to Neighbour"));
+        assert_eq!(t.app.wlan_net(match t.app.top() { Screen::Page { sel, .. } => sel, _ => 0 }).map(|n| n.ssid.as_str()), Some("Neighbour"), "the selection follows the network");
+    }
+
+    #[test]
+    fn saved_and_open_networks_connect_without_a_password_and_saved_ones_can_be_forgotten() {
+        let (mut t, fake) = with_wifi("wifisaved");
+        let now = t.t0;
+        select_network(&mut t, "Office", now);
+        t.app.key(Key::Enter, now);
+        assert!(screen_text(&t.app).contains("Connecting to Office"));
+        settle(&mut t, now);
+        select_network(&mut t, "Cafe: Free", now);
+        t.app.key(Key::Char('8'), now);
+        settle(&mut t, now);
+        assert_eq!(fake.0.lock().unwrap().connects, [("Office".to_string(), None), ("Cafe: Free".to_string(), None)]);
+        select_network(&mut t, "home-ap", now);
+        t.app.key(Key::Char('6'), now);
+        assert!(screen_text(&t.app).contains("Forget home-ap?"));
+        assert!(fake.0.lock().unwrap().forgot.is_empty(), "nothing before the confirmation");
+        t.app.key(Key::Char('8'), now);
+        settle(&mut t, now);
+        assert_eq!(fake.0.lock().unwrap().forgot, ["u1"]);
+        assert!(screen_text(&t.app).contains("Forgot home-ap"));
+        select_network(&mut t, "Neighbour", now);
+        t.app.key(Key::Char('6'), now);
+        settle(&mut t, now);
+        assert_eq!(fake.0.lock().unwrap().scans, 1, "6 scans on a network that is not saved");
+    }
+
+    #[test]
+    fn wifi_turns_off_and_a_wrong_password_says_so() {
+        let (mut t, fake) = with_wifi("wifioff");
+        let now = t.t0;
+        select_network(&mut t, "Neighbour", now);
+        t.app.key(Key::Enter, now);
+        for c in "wrongpass".chars() {
+            t.app.key(Key::Char(c), now);
+        }
+        t.app.key(Key::Enter, now);
+        settle(&mut t, now);
+        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("Secrets")));
+        t.app.set_top(Screen::Page { page: Page::Wifi, sel: 0 });
+        t.app.key(Key::Left, now);
+        settle(&mut t, now);
+        assert!(!fake.0.lock().unwrap().state.radio);
+        let text = screen_text(&t.app);
+        assert!(text.contains("Wi-Fi is off.") && !text.contains("Office"), "{text}");
+        assert_eq!(t.app.top(), Screen::Page { page: Page::Wifi, sel: 0 });
+    }
+
+    #[test]
+    fn without_nmcli_wifi_says_not_available() {
+        let mut t = setup("nowifi", &["A"]);
+        let now = t.t0;
+        open_category(&mut t, Page::Missing(text::WIFI), now);
+        let text = screen_text(&t.app);
+        assert!(text.contains("nmcli is not installed") && text.contains("Connected to home-ap"), "{text}");
+    }
+
+    #[test]
+    fn wifi_screens_fit_the_panel() {
+        let (mut t, fake) = with_wifi("wifilayout");
+        let now = t.t0;
+        {
+            let mut s = fake.0.lock().unwrap();
+            s.state.networks.push(net("A network with a very long name indeed, really", 99, false, false, Some("u9")));
+            for i in 0..8 {
+                s.state.networks.push(net(&format!("net{i}"), 30, true, false, None));
+            }
+        }
+        t.app.wlan_send(wifi::Act::Read);
+        settle(&mut t, now);
+        t.app.wlan_target = t.app.wlan.as_ref().unwrap().networks.last().cloned();
+        t.app.password = "a-very-long-password-that-does-not-fit-on-one-line-at-all".into();
+        let rows = t.app.wlan_rows();
+        let mut screens: Vec<Screen> = (0..rows).map(|sel| Screen::Page { page: Page::Wifi, sel }).collect();
+        screens.extend([Screen::Page { page: Page::WifiPassword, sel: 0 }, Screen::Page { page: Page::WifiForget, sel: 0 }]);
+        for theme in 0..THEMES.len() {
+            t.app.settings.theme = theme;
+            for s in &screens {
+                t.app.stack = vec![Screen::Home, Screen::Settings { sel: 4 }, *s];
+                let mut c = Canvas::new();
+                t.app.draw(&mut c);
+                assert!(c.layout_problems().is_empty(), "{s:?}: {:?}\n{}", c.layout_problems(), t.app.text_dump(&c));
+            }
+        }
+        t.app.wlan = None;
+        t.app.wlan_err = Some("Error: NetworkManager is not running.".into());
+        t.app.stack = vec![Screen::Home, Screen::Settings { sel: 4 }, Screen::Page { page: Page::Wifi, sel: 0 }];
+        assert!(screen_text(&t.app).contains("NetworkManager is not running"));
     }
 
     fn with_adb(tag: &str, on: bool) -> (T, FakeAdb) {

@@ -197,6 +197,7 @@ pub fn run() -> io::Result<()> {
             adb: adb::Helper::find().map(|h| Box::new(h) as Box<dyn adb::Adb>),
             updates: crate::updates::find().map(|h| Box::new(h) as Box<dyn crate::updates::Updates>),
             sound: crate::sound::find().map(|t| Box::new(t) as Box<dyn crate::sound::Sound>),
+            wifi: crate::wifi::find().map(|t| Box::new(t) as Box<dyn crate::wifi::Backend>),
             wake: wake.clone(),
         },
         now,
