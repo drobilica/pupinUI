@@ -107,6 +107,29 @@ pub fn parse(id: &str, text: &str, base: &Path) -> Option<App> {
     })
 }
 
+/// The command that starts `app` in its own process group, with the status and toast
+/// folders in its environment. Signals pupinUI blocks or ignores are reset for the app:
+/// not every libc's spawn does that.
+pub fn command(app: &App, status: &Path, toast: &Path) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    let cwd = if app.cwd.is_dir() { app.cwd.clone() } else { std::env::var_os("HOME").map(Into::into).unwrap_or_else(|| "/".into()) };
+    let mut c = std::process::Command::new(&app.exec[0]);
+    c.args(&app.exec[1..]).current_dir(cwd).env("PUPINUI_STATUS_DIR", status).env("PUPINUI_TOAST_DIR", toast).env("PUPINUI_APP_ID", &app.status_id).process_group(0);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        c.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+            for sig in [libc::SIGPIPE, libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGCHLD] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    c
+}
+
 /// An `Exec=` value as arguments: double quotes group, backslash escapes inside them, and
 /// field codes (%f, %U, ...) are dropped since nothing is ever opened with a file.
 pub fn split_exec(exec: &str) -> Vec<String> {
@@ -178,6 +201,31 @@ mod tests {
         }
         assert!(parse("x", "[Desktop Entry]\nName=X\n", Path::new("/")).is_none(), "no Exec");
         assert_eq!(parse("x", "[Desktop Entry]\nExec=x\nIcon=x\n", Path::new("/")).unwrap().icon, None, "icon names are not paths");
+    }
+
+    #[test]
+    fn started_apps_get_a_clean_signal_mask() {
+        std::thread::spawn(|| {
+            // SAFETY: blocking and ignoring signals in this test thread / process for the spawn.
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::sigaddset(&mut set, libc::SIGCHLD);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            }
+            let app = parse("t", "[Desktop Entry]\nExec=grep -E \"SigBlk|SigIgn\" /proc/self/status\n", Path::new("/")).unwrap();
+            let out = command(&app, Path::new("/tmp"), Path::new("/tmp")).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let mask = u64::from_str_radix(line.split_whitespace().nth(1).unwrap(), 16).unwrap();
+                let bad = (1u64 << (libc::SIGTERM - 1)) | (1 << (libc::SIGCHLD - 1)) | (1 << (libc::SIGPIPE - 1));
+                assert_eq!(mask & bad, 0, "{line}");
+            }
+            assert_eq!(text.lines().count(), 2, "{text}");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

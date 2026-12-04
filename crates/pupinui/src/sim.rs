@@ -72,7 +72,7 @@ pub fn run() -> Result<(), String> {
         }
         if let Some(i) = app.launch.take() {
             let a = &app.apps[i];
-            let r = std::process::Command::new(&a.exec[0]).args(&a.exec[1..]).env("PUPINUI_STATUS_DIR", &dirs.status).env("PUPINUI_TOAST_DIR", &dirs.toast).env("PUPINUI_APP_ID", &a.status_id).status();
+            let r = registry::command(a, &dirs.status, &dirs.toast).status();
             app.app_finished(i, r, Instant::now());
         }
         if app.power.take().is_some() {

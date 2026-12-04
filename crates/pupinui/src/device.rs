@@ -11,7 +11,6 @@ use pupin_ui::power::Backlight;
 use pupin_ui::Canvas;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
@@ -279,15 +278,7 @@ fn launch(app: &registry::App, dirs: &Dirs, kb: &mut Keyboard, sigfd: &OwnedFd) 
     if let Err(e) = kb.grab(false) {
         eprintln!("pupinui: keyboard release: {e}");
     }
-    let cwd = if app.cwd.is_dir() { app.cwd.clone() } else { std::env::var_os("HOME").map(Into::into).unwrap_or_else(|| "/".into()) };
-    let spawned = Command::new(&app.exec[0])
-        .args(&app.exec[1..])
-        .current_dir(cwd)
-        .env("PUPINUI_STATUS_DIR", &dirs.status)
-        .env("PUPINUI_TOAST_DIR", &dirs.toast)
-        .env("PUPINUI_APP_ID", &app.status_id)
-        .process_group(0)
-        .spawn();
+    let spawned = registry::command(app, &dirs.status, &dirs.toast).spawn();
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
@@ -327,25 +318,6 @@ fn power(p: Power) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn started_apps_do_not_inherit_blocked_signals() {
-        std::thread::spawn(|| {
-            // SAFETY: blocking SIGUSR2 in this test thread only.
-            unsafe {
-                let mut set: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut set);
-                libc::sigaddset(&mut set, libc::SIGUSR2);
-                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-            }
-            let out = Command::new("sh").args(["-c", "grep SigBlk /proc/self/status"]).process_group(0).output().unwrap();
-            let line = String::from_utf8_lossy(&out.stdout);
-            let mask = u64::from_str_radix(line.split_whitespace().nth(1).unwrap(), 16).unwrap();
-            assert_eq!(mask & (1 << (libc::SIGUSR2 - 1)), 0, "{line}");
-        })
-        .join()
-        .unwrap();
-    }
 
     #[test]
     fn the_timer_fires_once_and_disarms() {
