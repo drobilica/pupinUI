@@ -4,6 +4,7 @@
 use crate::gfx::{Canvas, H, W};
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
@@ -31,10 +32,12 @@ impl Framebuffer {
         Err(io::Error::other("no 320x170 16 bpp framebuffer"))
     }
 
-    /// Re-initialises the ST7789 (it can lose its state; the kernel cannot tell). Keeps the
-    /// framebuffer contents and takes about 0.25 s.
+    /// Powers the panel up and re-initialises the ST7789 (it can lose its state; the kernel
+    /// cannot tell). Keeps the framebuffer contents and takes about 0.25 s.
     pub fn reset_panel(&self) -> io::Result<()> {
-        fs::write(self.device.join("reset"), "1")
+        let on = unblank(&self.file);
+        let reset = fs::write(self.device.join("reset"), "1");
+        on.and(reset)
     }
 
     /// The next [`present`](Self::present) sends every row.
@@ -56,6 +59,18 @@ impl Framebuffer {
         self.prev.px.copy_from_slice(&canvas.px);
         Ok(rows)
     }
+}
+
+const FBIOBLANK: libc::c_ulong = 0x4611;
+const FB_BLANK_UNBLANK: libc::c_int = 0;
+
+/// With fbcon off nothing else powers the panel up, and it shows static until unblanked.
+fn unblank(file: &File) -> io::Result<()> {
+    // SAFETY: FBIOBLANK takes its argument by value; the fd is open for the call.
+    if unsafe { libc::ioctl(file.as_raw_fd(), FBIOBLANK as _, FB_BLANK_UNBLANK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Rows `y0..y0+n` as little-endian RGB565, padded to the framebuffer's `stride`.
