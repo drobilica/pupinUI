@@ -3,6 +3,15 @@
 pub const PRODUCT: &str = "pupinUI";
 pub const SETTINGS: &str = "Settings";
 pub const TERMINAL: &str = "Terminal";
+pub const TERM_RUNNING: &str = "running";
+pub const TERM_IDLE: &str = "login shell";
+pub const TERM_HOME: &str = "Home";
+pub const TERM_CLOSE: &str = "Close";
+pub const HELP_TERM_HOME: &str = "Home; the shell keeps on";
+pub const HELP_TERM_SCROLL: &str = "scroll back";
+pub const HELP_TERM_TAB: &str = "Tab; hold to lock";
+pub const HELP_TERM_CTRL: &str = "Ctrl, Alt + key";
+pub const HELP_TERM_EXIT: &str = "end the shell";
 pub const COMING: &str = "coming";
 pub const COMING_BODY: &str = "Coming in a later version.";
 

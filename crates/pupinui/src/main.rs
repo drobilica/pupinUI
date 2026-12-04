@@ -17,6 +17,7 @@ mod settings;
 mod sim;
 mod sound;
 mod status;
+mod term;
 mod text;
 mod updates;
 mod wifi;

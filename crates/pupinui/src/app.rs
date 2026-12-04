@@ -25,6 +25,8 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+mod terminal;
+
 pub const DIM_PCT: u8 = 20;
 pub const OFF_AFTER_DIM: Duration = Duration::from_secs(10);
 pub const TOAST: Duration = Duration::from_secs(2);
@@ -103,6 +105,7 @@ enum Screen {
     Countdown { until: Instant },
     Stopping { power: Power, since: Instant },
     Locked,
+    Terminal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -244,6 +247,7 @@ pub struct App {
     pub adb_replies: Vec<adb::Reply>,
     icons: RefCell<HashMap<PathBuf, Option<Image>>>,
     builtin_icons: [Image; 2],
+    term: crate::term::Term,
     dirty: bool,
     /// The id of the app to start now.
     pub launch: Option<String>,
@@ -331,6 +335,7 @@ impl App {
             prompt_sel: PROMPT_DENY,
             adb_replies: Vec::new(),
             icons: RefCell::new(HashMap::new()),
+            term: Default::default(),
             builtin_icons: [builtin(include_bytes!("../assets/icons/settings.png")), builtin(include_bytes!("../assets/icons/terminal.png"))],
             dirty: true,
             launch: None,
@@ -1220,6 +1225,9 @@ impl App {
             };
             return self.prompt_key(k, now);
         }
+        if self.top() == Screen::Terminal {
+            return self.term_key(k);
+        }
         if self.help {
             self.help = false;
             return;
@@ -1266,7 +1274,7 @@ impl App {
 
     fn dispatch(&mut self, k: Key, now: Instant) {
         match self.top() {
-            Screen::Home => self.home_key(k),
+            Screen::Home => self.home_key(k, now),
             Screen::Settings { sel } => {
                 let k = k.letter_arrows();
                 let cats = self.categories();
@@ -1298,11 +1306,11 @@ impl App {
             }
             Screen::Page { page: Page::WifiPassword, .. } => self.password_key(k, now),
             Screen::Page { page, sel } => self.page_key(page, sel, k.letter_arrows(), now),
-            Screen::Countdown { .. } | Screen::Stopping { .. } | Screen::Locked => {}
+            Screen::Countdown { .. } | Screen::Stopping { .. } | Screen::Locked | Screen::Terminal => {}
         }
     }
 
-    fn home_key(&mut self, k: Key) {
+    fn home_key(&mut self, k: Key, now: Instant) {
         let n = self.entries.len();
         let k = if self.prefix.is_empty() { k.letter_arrows() } else { k };
         if let Some(saved) = self.moving.clone() {
@@ -1338,7 +1346,7 @@ impl App {
                 if let Some(e) = self.entries.get(self.sel) {
                     match e.target {
                         Target::Settings => self.stack.push(Screen::Settings { sel: 0 }),
-                        Target::Terminal => self.stack.push(Screen::Page { page: Page::Coming(text::TERMINAL), sel: 0 }),
+                        Target::Terminal => self.term_open(now),
                         Target::App(i) => {
                             self.save_settings();
                             self.launch = Some(self.apps[i].id.clone());
@@ -1545,7 +1553,7 @@ impl App {
             Screen::Page { page: Page::Computers, .. } if !self.computers.is_empty() => vec![BACK, danger(text::REVOKE, Key::Enter)],
             Screen::Page { page: Page::Revoke(_), .. } => vec![BACK, danger(text::REVOKE, Key::Enter)],
             Screen::Page { .. } => vec![BACK],
-            Screen::Countdown { .. } | Screen::Stopping { .. } | Screen::Locked => vec![],
+            Screen::Countdown { .. } | Screen::Stopping { .. } | Screen::Locked | Screen::Terminal => vec![],
         }
     }
 
@@ -1578,6 +1586,8 @@ impl App {
         let th = self.theme();
         if let Some(p) = self.prompt() {
             self.draw_prompt(c, th, p);
+        } else if self.top() == Screen::Terminal {
+            self.draw_terminal(c, th);
         } else if self.help {
             ui::help_screen(c, th, &self.help_keys());
         } else {
@@ -1587,6 +1597,7 @@ impl App {
                 Screen::Page { page, sel } => self.draw_page(c, th, page, sel),
                 Screen::Countdown { until } => self.draw_countdown(c, th, until),
                 Screen::Locked => self.draw_locked(c, th),
+                Screen::Terminal => {}
                 Screen::Stopping { power: p, .. } => {
                     self.bar(c, &[text::POWER]);
                     ui::center_line(c, IN_Y + IN_H / 2 - CELL_H / 2, if p == Power::Off { text::POWERING_OFF } else { text::REBOOTING }, th.text);
@@ -1624,7 +1635,7 @@ impl App {
             .iter()
             .map(|e| match e.target {
                 Target::Settings => (self.settings_line(), true),
-                Target::Terminal => (text::COMING.to_string(), false),
+                Target::Terminal => self.term_line(),
                 Target::App(i) => {
                     let a = &self.apps[i];
                     match self.lines.get(&a.status_id) {
@@ -1749,7 +1760,6 @@ impl App {
             Page::Computers | Page::Revoke(_) => vec![text::SETTINGS, text::DEVELOPER, text::COMPUTERS],
             Page::WifiPassword | Page::WifiForget => vec![text::SETTINGS, text::WIFI],
             Page::BtForget => vec![text::SETTINGS, text::BLUETOOTH],
-            _ if page == Page::Coming(text::TERMINAL) => vec![text::TERMINAL],
             _ => vec![text::SETTINGS, name],
         };
         self.bar(c, &crumbs);
@@ -3378,5 +3388,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn term_wait(t: &mut T, done: impl Fn(&App) -> bool) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !done(&t.app) && Instant::now() < until {
+            t.app.term_read();
+            t.app.term_reap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done(&t.app), "{}", screen_text(&t.app));
+    }
+
+    #[test]
+    fn the_terminal_keeps_its_shell_when_leaving() {
+        let mut t = setup("term", &["A"]);
+        let now = t.t0;
+        let script = "stty -echo; echo ready; while read l; do echo \"got $l\"; [ \"$l\" = q ] && exit; done";
+        t.app.term = crate::term::Term::new(Some(["/bin/sh", "-c", script].map(std::ffi::OsString::from).to_vec()));
+        t.app.sel = names(&t.app).iter().position(|n| *n == text::TERMINAL).unwrap();
+        t.app.key(Key::Enter, now);
+        assert_eq!(t.app.top(), Screen::Terminal);
+        term_wait(&mut t, |a| screen_text(a).contains("ready"));
+        for k in [Key::Char('f'), Key::Char('5'), Key::Char('x'), Key::Esc, Key::Back, Key::Enter] {
+            t.app.key(k, now);
+        }
+        term_wait(&mut t, |a| screen_text(a).contains("got f5"));
+        assert_eq!(t.app.top(), Screen::Terminal, "Esc and digits go to the shell");
+        t.app.key(Key::Help, now);
+        assert!(screen_text(&t.app).contains(text::HELP_TERM_HOME));
+        t.app.key(Key::Enter, now);
+        assert_eq!(t.app.top(), Screen::Home);
+        assert!(t.app.term.running());
+        t.app.key(Key::Enter, now);
+        assert!(screen_text(&t.app).contains("got f5"), "the same shell");
+        for k in [Key::Char('q'), Key::Enter] {
+            t.app.key(k, now);
+        }
+        term_wait(&mut t, |a| !a.term.running());
+        assert_eq!(t.app.top(), Screen::Home);
     }
 }

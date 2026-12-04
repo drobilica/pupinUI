@@ -1,6 +1,6 @@
 //! The device main loop: sleeps in poll() on the keyboard, signals, one timer, inotify,
-//! fuel gauge uevents, adbd's framework socket and the debug bridge, and wakes only when one
-//! of them has news.
+//! fuel gauge uevents, adbd's framework socket, the debug bridge and the Terminal's shell,
+//! and wakes only when one of them has news.
 
 use crate::adb;
 use crate::app::{self, App, Config, Light, Power, RealProbe};
@@ -314,6 +314,7 @@ pub fn run() -> io::Result<()> {
             pfd((wake_fd >= 0).then_some(wake_fd)),
             pfd(link.fds()[0]),
             pfd(link.fds()[1]),
+            pfd(app.term_fd()),
         ];
         poll(&mut fds);
         let now = Instant::now();
@@ -321,8 +322,14 @@ pub fn run() -> io::Result<()> {
         if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
             break Err(io::Error::other("the keyboard went away"));
         }
-        if ready(1) && signals(&sigfd).iter().any(|s| *s != libc::SIGCHLD) {
-            break Ok(());
+        if ready(1) {
+            if signals(&sigfd).iter().any(|s| *s != libc::SIGCHLD) {
+                break Ok(());
+            }
+            app.term_reap();
+        }
+        if ready(8) {
+            app.term_read();
         }
         if ready(2) {
             drain(timer.0.as_raw_fd());

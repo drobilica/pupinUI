@@ -66,6 +66,8 @@ pub fn run() -> Result<(), String> {
                 app.on_change(c, now);
             }
         }
+        app.term_read();
+        app.term_reap();
         app.tick(now);
         if app.restart {
             return Ok(());
