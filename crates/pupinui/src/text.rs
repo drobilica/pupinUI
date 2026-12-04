@@ -42,6 +42,12 @@ pub const NOTE_THEME: &str = "Applies at once.";
 pub const NOTE_LAYOUT: &str = "Tiles in pages, or one at a time.";
 pub const NOTE_BRIGHTNESS: &str = "Lower saves battery. Fn+U/I.";
 pub const NOTE_SCREEN_OFF: &str = "Dims first, off 10 s later.";
+pub const WIFI_IDLE: &str = "Wi-Fi off";
+pub const NOTE_WIFI_IDLE: &str = "After the screen is off this long.";
+pub const PORTS: &str = "Ports";
+pub const EXT_5V: &str = "Ext 5V";
+pub const GROVE_5V: &str = "Grove 5V";
+pub const NOTE_PORTS: &str = "Power out for add-ons; off at boot.";
 
 pub const POWER_OFF: &str = "Power off";
 pub const REBOOT: &str = "Reboot";

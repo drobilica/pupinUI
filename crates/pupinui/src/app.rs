@@ -87,6 +87,7 @@ enum Page {
     WifiForget,
     Bluetooth,
     BtForget,
+    Ports,
     Coming(&'static str),
     /// The tool behind the page is not installed.
     Missing(&'static str),
@@ -198,6 +199,9 @@ pub struct App {
     help: bool,
     taps: Option<(Key, u8, Instant)>,
     last_esc: Option<Instant>,
+    leds: Option<PathBuf>,
+    /// Wi-Fi was turned off because the screen stayed off; it comes back with the screen.
+    wifi_idled: bool,
     prefix: String,
     moving: Option<Vec<String>>,
     lines: HashMap<String, String>,
@@ -274,6 +278,8 @@ pub struct Config {
     pub sound: Option<Box<dyn Sound>>,
     pub wifi: Option<Box<dyn wifi::Backend>>,
     pub bluetooth: Option<Box<dyn bluetooth::Backend>>,
+    /// The LED class folder holding the 5 V output switches.
+    pub leds: Option<PathBuf>,
     /// Wakes the main loop when a background command finishes.
     pub wake: Wake,
 }
@@ -296,6 +302,8 @@ impl App {
             help: false,
             taps: None,
             last_esc: None,
+            leds: cfg.leds,
+            wifi_idled: false,
             prefix: String::new(),
             moving: None,
             lines: HashMap::new(),
@@ -832,6 +840,9 @@ impl App {
             if c.1 == Page::Bluetooth && self.blue_jobs.is_none() {
                 c.1 = Page::Missing(text::BLUETOOTH);
             }
+            if c.1 == Page::Ports && self.port_on(0).is_none() {
+                c.1 = Page::Missing(text::PORTS);
+            }
         }
         if self.adb.is_some() {
             v.insert(4, (text::DEVELOPER, Page::Developer));
@@ -998,6 +1009,33 @@ impl App {
             self.light_since = now;
             self.dirty = true;
         }
+        if l == Light::On && self.wifi_idled {
+            self.wifi_idled = false;
+            self.wlan_send(wifi::Act::Radio(true));
+        }
+    }
+
+    fn wifi_idle_at(&self) -> Option<Instant> {
+        let on = matches!(self.wifi, Wifi::On | Wifi::Connected(_));
+        (self.light == Light::Off && self.settings.wifi_idle > 0 && on && !self.wifi_idled && self.wlan_jobs.is_some() && !self.upd.busy())
+            .then(|| self.light_since + Duration::from_secs(u64::from(self.settings.wifi_idle)))
+    }
+
+    fn port_path(&self, i: usize) -> Option<PathBuf> {
+        Some(self.leds.as_ref()?.join(PORTS[i].1).join("brightness"))
+    }
+
+    fn port_on(&self, i: usize) -> Option<bool> {
+        pupin_ui::sysfs::read::<u32>(self.port_path(i)?).map(|v| v > 0)
+    }
+
+    fn port_toggle(&mut self, i: usize, now: Instant) {
+        let Some(on) = self.port_on(i) else { return };
+        let Some(p) = self.port_path(i) else { return };
+        if let Err(e) = std::fs::write(&p, if on { "0" } else { "1" }) {
+            self.toast(format!("{}: {e}", PORTS[i].0), true, now);
+        }
+        self.dirty = true;
     }
 
     /// A change the inotify watcher saw.
@@ -1055,7 +1093,7 @@ impl App {
                 d.push(self.light_since + OFF_AFTER_DIM);
                 d.push(self.minute_at);
             }
-            Light::Off => {}
+            Light::Off => d.extend(self.wifi_idle_at()),
         }
         d.into_iter().min()
     }
@@ -1098,6 +1136,13 @@ impl App {
                 self.toast = None;
             }
             _ => {}
+        }
+        if self.wifi_idle_at().is_some_and(|t| now >= t) {
+            self.wifi = self.probe.wifi();
+            if self.wifi_idle_at().is_some() {
+                self.wifi_idled = true;
+                self.wlan_send(wifi::Act::Radio(false));
+            }
         }
         if self.light != Light::Off && now >= self.minute_at {
             self.minute(now);
@@ -1424,6 +1469,7 @@ impl App {
             Page::Display => DISPLAY_OPTS.len(),
             Page::Power => POWER_ROWS.len(),
             Page::Developer => 2,
+            Page::Ports => PORTS.len(),
             Page::Computers => self.computers.len(),
             Page::Updates => self.upd_actions().len(),
             Page::Sound if self.snd.is_some() => 2,
@@ -1450,9 +1496,13 @@ impl App {
                         let b = if fwd { s.brightness.saturating_add(settings::BRIGHTNESS_STEP) } else { s.brightness.saturating_sub(settings::BRIGHTNESS_STEP) };
                         s.brightness = settings::clamp_brightness(b);
                     }
-                    _ => {
+                    3 => {
                         let i = settings::SCREEN_OFF.iter().position(|v| *v == s.screen_off).unwrap_or(2);
                         s.screen_off = settings::SCREEN_OFF[cycle(i, settings::SCREEN_OFF.len(), fwd)];
+                    }
+                    _ => {
+                        let i = settings::WIFI_IDLE.iter().position(|v| *v == s.wifi_idle).unwrap_or(2);
+                        s.wifi_idle = settings::WIFI_IDLE[cycle(i, settings::WIFI_IDLE.len(), fwd)];
                     }
                 }
                 self.settings_dirty = true;
@@ -1487,6 +1537,7 @@ impl App {
                     self.stack.push(Screen::Page { page: Page::BtForget, sel: 0 });
                 }
             }
+            Page::Ports if matches!(k, Key::Left | Key::Right | Key::Enter) => self.port_toggle(sel.min(PORTS.len() - 1), now),
             Page::Developer if sel == 0 && matches!(k, Key::Left | Key::Right | Key::Enter) => self.adb_toggle(now),
             Page::Developer if matches!(k, Key::Enter | Key::Right) => {
                 self.stack.push(Screen::Page { page: Page::Computers, sel: 0 });
@@ -1550,6 +1601,7 @@ impl App {
             Screen::Page { page: Page::WifiForget, .. } => vec![BACK, danger(text::FORGET, Key::Enter)],
             Screen::Page { page: Page::Power, sel: 0 } => vec![BACK, soft(text::LOCK, Key::Enter)],
             Screen::Page { page: Page::Power, sel } => vec![BACK, danger(POWER_ROWS[sel.min(POWER_ROWS.len() - 1)], Key::Enter)],
+            Screen::Page { page: Page::Ports, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::Developer, sel } => vec![BACK, soft(if sel == 0 { text::CHANGE } else { text::OPEN }, Key::Enter)],
             Screen::Page { page: Page::Updates, sel } => match self.upd_actions().get(sel).map(|a| a.2) {
                 Some(UpdAction::Check) => vec![BACK, soft(text::CHECK, Key::Enter)],
@@ -1708,6 +1760,10 @@ impl App {
             Page::Battery => (self.battery.as_ref().map(|b| format!("{}%", b.pct)).unwrap_or_default(), Tone::Live),
             Page::Power => (String::new(), Tone::Dim),
             Page::About => (concat!("v", env!("CARGO_PKG_VERSION")).into(), Tone::Dim),
+            Page::Ports => match (0..PORTS.len()).filter(|&i| self.port_on(i) == Some(true)).count() {
+                0 => (text::OFF.into(), Tone::Dim),
+                _ => (text::ON.into(), Tone::Live),
+            },
             Page::Developer if self.adb_on() => (text::ON.into(), Tone::Live),
             Page::Developer => (text::OFF.into(), Tone::Dim),
             Page::Coming(_) => (text::COMING.into(), Tone::Dim),
@@ -1753,11 +1809,8 @@ impl App {
             0 => self.theme().name.into(),
             1 => (if s.layout == Layout::Grid { text::GRID } else { text::CAROUSEL }).into(),
             2 => format!("{}%", s.brightness),
-            _ => match s.screen_off {
-                0 => text::NEVER.into(),
-                v if v % 60 == 0 => format!("{} min", v / 60),
-                v => format!("{v} s"),
-            },
+            3 => duration_text(s.screen_off),
+            _ => duration_text(s.wifi_idle),
         }
     }
 
@@ -1817,6 +1870,12 @@ impl App {
                 let rows: Vec<(&str, String)> = rows.iter().map(|(k, v)| (*k, ui::fit_chars(v, 28))).collect();
                 let rows: Vec<(&str, &str)> = rows.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 ui::fields(c, th, IN_Y, 11 * ui::CELL_W, &rows);
+            }
+            Page::Ports => {
+                let values: Vec<String> = (0..PORTS.len()).map(|i| format!("← {} →", if self.port_on(i) == Some(true) { text::ON } else { text::OFF })).collect();
+                let rows: Vec<Row> = PORTS.iter().zip(&values).map(|((l, _), v)| Row { label: l, right: v, right_tone: Tone::Live }).collect();
+                ui::list(c, th, IN_X, IN_Y, IN_W, rows.len(), &rows, sel);
+                f.draw(c, IN_X, IN_Y + IN_H - CELL_H, text::NOTE_PORTS, th.dim);
             }
             Page::Developer => {
                 let on = self.adb_on();
@@ -2059,7 +2118,7 @@ impl App {
     }
 }
 
-const CATEGORIES: [(&str, Page); 8] = [
+const CATEGORIES: [(&str, Page); 9] = [
     (text::DISPLAY, Page::Display),
     (text::BATTERY, Page::Battery),
     (text::POWER, Page::Power),
@@ -2067,15 +2126,26 @@ const CATEGORIES: [(&str, Page); 8] = [
     (text::WIFI, Page::Wifi),
     (text::BLUETOOTH, Page::Bluetooth),
     (text::SOUND, Page::Sound),
+    (text::PORTS, Page::Ports),
     (text::UPDATES, Page::Coming(text::UPDATES)),
 ];
 
-const DISPLAY_OPTS: [(&str, &str); 4] = [
+const DISPLAY_OPTS: [(&str, &str); 5] = [
     (text::THEME, text::NOTE_THEME),
     (text::HOME_LAYOUT, text::NOTE_LAYOUT),
     (text::BRIGHTNESS, text::NOTE_BRIGHTNESS),
     (text::SCREEN_OFF, text::NOTE_SCREEN_OFF),
+    (text::WIFI_IDLE, text::NOTE_WIFI_IDLE),
 ];
+const PORTS: [(&str, &str); 2] = [(text::EXT_5V, "ext_5v_out"), (text::GROVE_5V, "grove_5v_out")];
+
+fn duration_text(secs: u32) -> String {
+    match secs {
+        0 => text::NEVER.into(),
+        v if v % 60 == 0 => format!("{} min", v / 60),
+        v => format!("{v} s"),
+    }
+}
 
 fn tool_for(page: &str) -> &'static str {
     match page {
@@ -2156,6 +2226,7 @@ mod tests {
             sound: None,
             wifi: None,
             bluetooth: None,
+            leds: None,
             wake: crate::jobs::no_wake(),
         };
         T { app: App::new(cfg, t0), probe, root, t0 }
@@ -3030,6 +3101,77 @@ mod tests {
         settle(&mut t, now);
         assert_eq!(fake.0.lock().unwrap().scans, reads + 2, "read again once the device is up");
         assert!(t.app.wlan.as_ref().is_some_and(|s| s.ready) && screen_text(&t.app).contains("Office"));
+    }
+
+    #[test]
+    fn wifi_turns_off_while_the_screen_stays_off_and_back_on_with_it() {
+        let (mut t, fake) = with_wifi("wifiidle");
+        let t0 = t.t0;
+        t.app.stack = vec![Screen::Home];
+        t.app.settings.screen_off = 30;
+        t.app.settings.wifi_idle = 300;
+        t.probe.borrow_mut().wifi = Wifi::Connected("home-ap".into());
+        t.app.tick(t0 + Duration::from_secs(30));
+        t.app.tick(t0 + Duration::from_secs(40));
+        assert_eq!(t.app.light, Light::Off);
+        assert_eq!(t.app.next_deadline(t0 + Duration::from_secs(40)), Some(t0 + Duration::from_secs(340)));
+        settle(&mut t, t0 + Duration::from_secs(339));
+        assert!(fake.0.lock().unwrap().state.radio);
+        settle(&mut t, t0 + Duration::from_secs(340));
+        radio_wait(&fake, false);
+        t.probe.borrow_mut().wifi = Wifi::Off;
+        t.app.wifi = Wifi::Off;
+        assert_eq!(t.app.next_deadline(t0 + Duration::from_secs(341)), None);
+        t.app.key(Key::Right, t0 + Duration::from_secs(400));
+        settle(&mut t, t0 + Duration::from_secs(400));
+        radio_wait(&fake, true);
+    }
+
+    fn radio_wait(fake: &FakeWifi, on: bool) {
+        let t0 = Instant::now();
+        while fake.0.lock().unwrap().state.radio != on && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(fake.0.lock().unwrap().state.radio, on);
+    }
+
+    #[test]
+    fn wifi_the_user_turned_off_stays_off() {
+        let (mut t, fake) = with_wifi("wifiidle2");
+        let t0 = t.t0;
+        t.app.stack = vec![Screen::Home];
+        t.app.settings.screen_off = 30;
+        t.probe.borrow_mut().wifi = Wifi::Off;
+        fake.0.lock().unwrap().state.radio = false;
+        t.app.tick(t0 + Duration::from_secs(30));
+        t.app.tick(t0 + Duration::from_secs(40));
+        t.app.tick(t0 + Duration::from_secs(1840));
+        assert_eq!(t.app.next_deadline(t0 + Duration::from_secs(1840)), None);
+        t.app.key(Key::Right, t0 + Duration::from_secs(4000));
+        settle(&mut t, t0 + Duration::from_secs(4000));
+        assert!(!fake.0.lock().unwrap().state.radio);
+    }
+
+    #[test]
+    fn ports_switch_the_5v_outputs() {
+        let mut t = setup("ports", &["A"]);
+        let now = t.t0;
+        assert!(t.app.categories().contains(&(text::PORTS, Page::Missing(text::PORTS))));
+        let leds = t.root.join("leds");
+        for n in ["ext_5v_out", "grove_5v_out"] {
+            std::fs::create_dir_all(leds.join(n)).unwrap();
+            std::fs::write(leds.join(n).join("brightness"), "0\n").unwrap();
+        }
+        t.app.leds = Some(leds.clone());
+        open_category(&mut t, Page::Ports, now);
+        t.app.key(Key::Down, now);
+        t.app.key(Key::Right, now);
+        assert_eq!(std::fs::read_to_string(leds.join("grove_5v_out/brightness")).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(leds.join("ext_5v_out/brightness")).unwrap(), "0\n");
+        assert!(screen_text(&t.app).contains("Grove 5V"));
+        assert_eq!(t.app.category_detail(Page::Ports).0, text::ON);
+        t.app.key(Key::Enter, now);
+        assert_eq!(std::fs::read_to_string(leds.join("grove_5v_out/brightness")).unwrap(), "0");
     }
 
     #[test]

@@ -20,12 +20,13 @@ pub struct Settings {
     pub bridge: bool,
     /// Reserved for Settings > Sound (phase B).
     pub key_clicks: bool,
-    /// Reserved for Wi-Fi idle-off (phase B): seconds after screen-off, 0 is never.
+    /// Seconds after the screen goes off before Wi-Fi turns off; 0 is never.
     pub wifi_idle: u32,
 }
 
 pub const BRIGHTNESS_STEP: u8 = 10;
 pub const SCREEN_OFF: [u32; 6] = [15, 30, 60, 120, 300, 0];
+pub const WIFI_IDLE: [u32; 5] = [300, 900, 1800, 3600, 0];
 
 impl Default for Settings {
     fn default() -> Self {

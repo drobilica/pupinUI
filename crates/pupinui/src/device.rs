@@ -201,6 +201,7 @@ pub fn run() -> io::Result<()> {
             sound: crate::sound::find().map(|t| Box::new(t) as Box<dyn crate::sound::Sound>),
             wifi: crate::wifi::find().map(|t| Box::new(t) as Box<dyn crate::wifi::Backend>),
             bluetooth: crate::bluetooth::find().map(|t| Box::new(t) as Box<dyn crate::bluetooth::Backend>),
+            leds: Some("/sys/class/leds".into()),
             wake: wake.clone(),
         },
         now,

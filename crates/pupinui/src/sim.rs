@@ -37,6 +37,7 @@ pub fn run() -> Result<(), String> {
         sound: Some(Box::new(sound)),
         wifi: Some(Box::new(wifi)),
         bluetooth: Some(Box::new(bluetooth)),
+        leds: Some(fake_leds()),
         wake: crate::jobs::no_wake(),
     };
     let mut app = App::new(config, now);
@@ -118,4 +119,16 @@ pub fn run() -> Result<(), String> {
     }
     app.save_settings();
     Ok(())
+}
+
+fn fake_leds() -> std::path::PathBuf {
+    let dir = status::runtime_dir().join("fake-leds");
+    for name in ["ext_5v_out", "grove_5v_out"] {
+        let d = dir.join(name);
+        let _ = std::fs::create_dir_all(&d);
+        if !d.join("brightness").exists() {
+            let _ = std::fs::write(d.join("brightness"), "0\n");
+        }
+    }
+    dir
 }
