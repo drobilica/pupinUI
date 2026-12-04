@@ -1,0 +1,66 @@
+#!/bin/sh
+# Stands in for BlueZ's bluetoothctl in the simulator, for the calls pupinUI makes. State
+# lives in $PUPINUI_FAKE_BLUETOOTHCTL. The keyboard asks for a passkey while pairing.
+d="${PUPINUI_FAKE_BLUETOOTHCTL:-${TMPDIR:-/tmp}/pupinui-fake-btctl-$(id -u)}"
+mkdir -p "$d"
+[ -e "$d/power" ] || echo yes > "$d/power"
+[ -e "$d/paired" ] || echo "F4:93:9F:5D:E0:45|Earbuds Pro|yes" > "$d/paired"
+power=$(cat "$d/power")
+nearby() {
+    printf '%s\n' "F4:93:9F:5D:E0:45|Earbuds Pro" "C8:2A:DD:10:77:3E|Travel Keyboard" "38:18:4C:0A:9B:21|Kitchen Speaker" "5A:11:02:B3:C4:D5|5A-11-02-B3-C4-D5"
+}
+name() { nearby | grep "^$1|" | cut -d'|' -f2; }
+[ "$1" = --timeout ] && shift 2
+case "$1 $2" in
+"show ")
+    printf 'Controller 2C:CF:67:00:11:22 (public)\n\tName: pupinos\n\tPowered: %s\n\tPairable: yes\n' "$power"
+    ;;
+"devices Paired")
+    while IFS='|' read -r m n _; do echo "Device $m $n"; done < "$d/paired"
+    ;;
+"devices ")
+    [ -e "$d/scanned" ] && nearby | while IFS='|' read -r m n; do echo "Device $m $n"; done
+    ;;
+"info "*)
+    line=$(grep "^$2|" "$d/paired")
+    [ -n "$line" ] || { [ -e "$d/scanned" ] && [ -n "$(name "$2")" ] && { printf 'Device %s (random)\n\tName: %s\n\tPaired: no\n\tConnected: no\n' "$2" "$(name "$2")"; exit 0; }; echo "Device $2 not available"; exit 1; }
+    printf 'Device %s (public)\n\tName: %s\n\tPaired: yes\n\tConnected: %s\n' "$2" "$(echo "$line" | cut -d'|' -f2)" "$(echo "$line" | cut -d'|' -f3)"
+    ;;
+"scan on")
+    [ "$power" = yes ] || { echo "Failed to start discovery: org.bluez.Error.NotReady"; exit 1; }
+    printf 'Discovery started\n'
+    sleep 3
+    nearby | while IFS='|' read -r m n; do printf '[\033[0;92mNEW\033[0m] Device %s %s\n' "$m" "$n"; done
+    touch "$d/scanned"
+    ;;
+"power on" | "power off")
+    [ "$2" = on ] && echo yes > "$d/power" || echo no > "$d/power"
+    echo "Changing power $2 succeeded"
+    ;;
+"pair "*)
+    n=$(name "$2")
+    [ -n "$n" ] || { echo "Device $2 not available"; exit 1; }
+    echo "Attempting to pair with $2"
+    case $n in *Keyboard*) echo "[agent] Passkey: 482913"; sleep 2 ;; *) sleep 1 ;; esac
+    echo "$2|$n|no" >> "$d/paired"
+    echo "Pairing successful"
+    ;;
+"trust "*)
+    echo "Changing $2 trust succeeded"
+    ;;
+"connect "* | "disconnect "*)
+    [ "$power" = yes ] || { echo "Failed to connect: org.bluez.Error.NotReady"; exit 1; }
+    grep -q "^$2|" "$d/paired" || { echo "Device $2 not available"; exit 1; }
+    c=yes; [ "$1" = disconnect ] && c=no
+    sed -i "s/^\($2|[^|]*\)|.*/\1|$c/" "$d/paired"
+    [ $c = yes ] && echo "Connection successful" || echo "Successful disconnected"
+    ;;
+"remove "*)
+    grep -v "^$2|" "$d/paired" > "$d/paired.new"; mv "$d/paired.new" "$d/paired"
+    echo "Device has been removed"
+    ;;
+*)
+    echo "fake-bluetoothctl: not handled: $*" >&2
+    exit 2
+    ;;
+esac

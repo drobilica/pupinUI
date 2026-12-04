@@ -8,8 +8,8 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 
 > **Status:** phase A works on the device: the home screen (Grid and Carousel), Settings
 > (Display, Battery, Power, About, Developer with USB debugging), launching apps,
-> screen-off and low battery. Settings → Updates, Sound and Wi-Fi are done but not yet
-> tried on the device. Bluetooth and the Terminal say *coming*.
+> screen-off and low battery. Settings → Updates, Sound, Wi-Fi and Bluetooth are done but
+> not yet tried on the device. The Terminal says *coming*.
 
 ## Design
 
@@ -34,7 +34,8 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 | Settings | Wi-Fi, Bluetooth (including headphones), brightness, screen-off timer, sound, battery, date/time/locale, Updates, About, USB debugging, power off and reboot |
 | Terminal | a 40x10 shell on the device keyboard |
 
-Settings talks to NetworkManager, BlueZ and PipeWire over D-Bus; Updates uses apt.
+Settings talks to NetworkManager, BlueZ and PipeWire through `nmcli`, `bluetoothctl` and
+`wpctl`; Updates uses apt.
 
 ## Later
 
@@ -124,6 +125,17 @@ Esc cancels). *Forget* deletes a saved network after a confirmation. It runs `nm
 `connection up`, `connection delete`); a change polkit refuses is tried once more through
 `sudo -n nmcli`. Without `nmcli` the page says *not available*. `$PUPINUI_NMCLI` overrides
 the command; the simulator uses `samples/fake-nmcli`.
+
+## Bluetooth
+
+*Settings → Bluetooth* turns Bluetooth on and off and lists paired devices, connected or
+not. *Scan* (key 6) looks for new devices for 10 s; Enter pairs a new one, trusts and
+connects it (a keyboard shows the code to type on it), connects a paired one or
+disconnects a connected one. *Forget* removes a pairing after a confirmation. It runs
+`bluetoothctl` one command at a time (`show`, `devices Paired`, `info`, `scan on`, `pair`,
+`trust`, `connect`, `disconnect`, `remove`, `power`); without it the page says *not
+available*. `$PUPINUI_BLUETOOTHCTL` overrides the command; the simulator uses
+`samples/fake-bluetoothctl`.
 
 ## USB debugging
 

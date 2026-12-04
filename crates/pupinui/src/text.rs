@@ -275,3 +275,30 @@ pub fn wifi_status(ssid: &str, signal: u8, ip: Option<&str>) -> String {
         None => format!("{ssid}  {signal}%"),
     }
 }
+
+pub const NO_ADAPTER: &str = "no Bluetooth adapter";
+pub const NO_BLUETOOTH: &str = "No Bluetooth.";
+pub const BT_IS_OFF: &str = "Bluetooth is off.";
+pub const NO_DEVICES: &str = "No devices. Scan to find some.";
+pub const PAIRED: &str = "Paired";
+pub const NEW: &str = "New";
+pub const PAIR: &str = "Pair";
+pub const DISCONNECT: &str = "Disconnect";
+pub const BT_FORGET_BODY: [&str; 2] = ["It must be paired again", "before it can connect."];
+pub const HELP_BT_CONNECT: &str = "pair, connect or disconnect";
+
+pub fn bt_status(paired: usize, connected: usize) -> String {
+    format!("{paired} paired, {connected} connected")
+}
+
+pub fn type_passkey(code: &str) -> String {
+    format!("Type {code} on it, then Enter")
+}
+
+pub fn disconnected(name: &str) -> String {
+    format!("Disconnected {name}")
+}
+
+pub fn bt_failed(e: &dyn std::fmt::Display) -> String {
+    format!("Bluetooth: {e}")
+}
