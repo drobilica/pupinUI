@@ -1266,7 +1266,7 @@ impl App {
     /// A held key repeating: acts like the key but does not keep the screen awake, and does
     /// nothing while it is dim or off.
     pub fn key_repeat(&mut self, k: Key, now: Instant) {
-        if self.light == Light::On && self.top() != Screen::Locked && !self.st_keys_up() {
+        if self.light == Light::On && !matches!(self.top(), Screen::Locked | Screen::SelfTest) {
             self.handle(k, now);
         }
     }
@@ -3744,6 +3744,8 @@ mod tests {
         let now = t.t0;
         assert!(t.app.st.is_none() && *tones.lock().unwrap() == 0, "nothing runs until it is started");
         start_selftest(&mut t, now);
+        t.app.key_repeat(Key::Enter, now);
+        assert_eq!(phase(&t), Some(Phase::Colour(0)), "a held key does not step through");
         for i in 0..4 {
             assert_eq!(phase(&t), Some(Phase::Colour(i)));
             t.app.key(Key::Char('8'), now);
@@ -3765,6 +3767,8 @@ mod tests {
         t.app.key(Key::Esc, now);
         t.app.key(Key::Esc, now + Duration::from_millis(100));
         assert_eq!(phase(&t), Some(Phase::Sound));
+        t.app.key(Key::Enter, now);
+        assert_eq!(phase(&t), Some(Phase::Sound), "no answer before the tone has played");
         settle(&mut t, now);
         assert_eq!(*tones.lock().unwrap(), 1);
         t.app.key(Key::Char('6'), now);

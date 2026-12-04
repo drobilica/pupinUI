@@ -231,6 +231,7 @@ impl App {
             }
             (Phase::ScreenAsk, AGAIN_KEY) => self.set_phase(Phase::Colour(0)),
             (Phase::Keys, k) => self.st_key_press(k, now),
+            (Phase::Sound, Key::Enter | NO_KEY) if self.st.as_ref().is_some_and(|r| r.playing) => {}
             (Phase::Sound, Key::Enter) => self.st_sound_answer(true),
             (Phase::Sound, NO_KEY) => self.st_sound_answer(false),
             (Phase::Sound, AGAIN_KEY) => self.st_play(),

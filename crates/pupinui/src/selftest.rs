@@ -189,7 +189,7 @@ pub fn battery(b: Option<&Battery>) -> Check {
         }
     }
     if let Some(t) = b.temp_c10 {
-        parts.push(format!("{}.{} C", t / 10, (t % 10).abs()));
+        parts.push(format!("{:.1} C", t as f32 / 10.0));
         if !(-200..=700).contains(&t) {
             bad.push("temperature");
         }
@@ -492,6 +492,7 @@ mod tests {
     fn battery_readings_must_be_sane() {
         assert_eq!(battery(Some(&gauge())), pass("66%, 3.85 V, 31.2 C, Discharging"));
         assert_eq!(battery(None).outcome, Outcome::Fail);
+        assert_eq!(battery(Some(&Battery { temp_c10: Some(-5), ..gauge() })).detail, "66%, 3.85 V, -0.5 C, Discharging");
         let r = battery(Some(&Battery { voltage_mv: Some(65535), ..gauge() }));
         assert_eq!(r.outcome, Outcome::Fail);
         assert!(r.detail.starts_with("odd voltage"), "{}", r.detail);
