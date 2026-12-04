@@ -6,7 +6,9 @@ glance.
 
 Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 
-> **Status:** planned. Design below; no code yet.
+> **Status:** phase A works on the device: the home screen (Grid and Carousel), Settings
+> (Display, Battery, Power, About), launching apps, screen-off and low battery. Wi-Fi,
+> Bluetooth, Sound, Updates and the Terminal say *coming*.
 
 ## Design
 
@@ -37,9 +39,145 @@ Settings talks to NetworkManager, BlueZ and PipeWire over D-Bus; Updates uses ap
 
 - **App installer** (v1.1): install, update and remove apps from the pupinOS apt
   repository, built for speed.
-- **Shared UI crate:** drawing, font, theme and keyboard code as a library, so other apps
-  look and behave the same.
+
+## Home
+
+Two layouts, picked in *Settings → Display → Home layout*:
+
+- **Grid** (default): 2x3 tiles, each with a name and one live status line. More than six
+  entries go on pages; ← → past the edge turns the page; dots in the status bar show where
+  you are.
+- **Carousel:** one big entry in the middle (its icon, or its name in a large font), the
+  neighbours at the sides.
+
+Settings and Terminal come first, then apps in install order. *Move* (key 6) picks a tile
+up; arrows move it, Enter drops it, Esc cancels. The order is saved. Typing letters jumps
+to the first name that starts with them; Esc clears.
+
+The status bar shows the breadcrumb, Wi-Fi and Bluetooth glyphs when connected, the 24 h
+clock (updated once a minute, only while the screen is on) and the battery. Dates follow
+`LC_TIME`.
+
+## Keys
+
+| Key | Does |
+|---|---|
+| arrows (Fn+F X Z C) | move |
+| Enter | open |
+| Esc | back; on Home, clears the jump text, else opens the power menu |
+| 4-8 | softkeys under the screen |
+| a-z on Home | jump to a name |
+| Fn+H | key help |
+| Fn+U / Fn+I | brightness down / up |
+| Fn+S / Fn+D | volume down / up (not wired yet) |
+| Fn+A | mute (not wired yet) |
+| Fn+J | screenshot to `~/Pictures/pupinui/` as PNG |
+
+The Fn shortcuts only work while pupinUI has the screen; a running app gets every key.
+
+## Power
+
+After the screen-off time (Settings → Display) the screen dims to 20%, then goes dark 10 s
+later. Any key wakes it, and that key does nothing else. While the screen is off pupinUI
+does no work at all: no timers, no redraws, no file watching. At 15% battery it shows a
+warning and the battery turns red; at 3% it counts down 10 s and powers off cleanly,
+unless a charger is plugged in.
+
+## Apps
+
+An app is a `.desktop` file in `/usr/share/pupinui/apps/`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Weather Station
+Comment=Sensors nearby
+Exec=/usr/bin/weather
+X-Pupin-Icon=/usr/share/pupinui/icons/weather.png
+X-Pupin-Status=weather
+```
+
+- `Exec` follows the desktop-entry rules (quotes, `%` codes dropped).
+- `X-Pupin-Icon` (or `Icon`, if it ends in `.png`): a small pixel-art PNG, drawn at 64x64
+  in the carousel. Without one, the carousel shows the name in a large font.
+- `X-Pupin-Status`: the id of the app's status line; the default is the file name.
+- `Hidden`, `NoDisplay` and `Terminal=true` entries are skipped.
+
+Entries in `/usr/share/APPLaunch/applications/` are shown too, read-only.
+
+When the user opens an app, pupinUI stops drawing, releases the keyboard and waits. When
+the app exits it takes the keyboard back, resets the panel and redraws. One app runs at a
+time. If the app crashes or exits with an error, a message says so.
+
+### Status lines and messages
+
+An app tells the home screen something by writing a small file. Both folders are passed to
+the app in its environment:
+
+| File | Env var | Shows |
+|---|---|---|
+| `$XDG_RUNTIME_DIR/pupinui/status/<id>` | `PUPINUI_STATUS_DIR` | the tile's status line |
+| `$XDG_RUNTIME_DIR/pupinui/toast/<id>` | `PUPINUI_TOAST_DIR` | a short message at the top |
+
+Only the first line is used, up to 40 characters. Write to a temporary name and rename it
+into place. `PUPINUI_APP_ID` holds the app's `<id>`. Files are read when they change, only
+while the screen is on. Status lines changed while it is off show up when it wakes;
+messages sent while it is off are dropped, and each message is shown once.
+
+```sh
+echo "18°C 54%" > "$PUPINUI_STATUS_DIR/.weather.tmp" && mv "$PUPINUI_STATUS_DIR/.weather.tmp" "$PUPINUI_STATUS_DIR/weather"
+```
+
+## Settings file
+
+`~/.config/pupinui/settings.txt` (or `$XDG_CONFIG_HOME/pupinui`, or `$PUPINUI_CONFIG`),
+one `key: value` per line: `theme`, `home` (`grid`/`carousel`), `brightness` (%),
+`screen_off` (seconds, 0 = never), `order`, `bridge` (`on`/`off`). `key_clicks` and
+`wifi_idle` are kept for later.
+
+## Building
+
+Rust 1.88 or newer.
+
+```sh
+cargo test --workspace
+cargo run                        # the simulator window, with sample apps
+```
+
+In the simulator, F5/F6 are brightness, F7/F8 volume, F9 mute, F12 screenshot, and clicking
+a softkey label presses it. To run it without a display:
+`XMODIFIERS=@im=none xvfb-run -a cargo run`.
+
+For the device, a static arm64 binary needs only `rustup target add
+aarch64-unknown-linux-musl`:
+
+```sh
+cargo build --release --target aarch64-unknown-linux-musl --no-default-features -p pupinui
+PUPINUI_HOST=user@device ./deploy.sh    # build and install to /usr/local/bin
+```
+
+On the device it runs as the normal login user (`pupinui device`), with access to the
+framebuffer, input and backlight.
+
+### Driving it remotely
+
+With `PUPINUI_BRIDGE=1` (or `bridge: on`), pupinUI listens on TCP port 7879 for key
+presses, screen text and screenshots, with a token from `~/.config/pupinui/bridge-token`:
+
+```sh
+pupinui ctl user@device right right enter wait:500 text shot:home.png
+```
+
+## Code
+
+| Crate | What | License |
+|---|---|---|
+| `crates/pupin-ui` | framebuffer, fonts, themes, widgets, keyboard, backlight, simulator, bridge; for any app that wants to look the same | MIT |
+| `crates/pupinui` | the home screen and Settings | GPL-3.0-or-later |
 
 ## License
 
-[GPL-3.0-or-later](LICENSE). The Spleen font is BSD-2-Clause, © Frederic Cambus.
+pupinUI is [GPL-3.0-or-later](LICENSE). The `pupin-ui` crate is
+[MIT](crates/pupin-ui/LICENSE-MIT); its framebuffer flush and keyboard code come from
+zerotag (MIT, © sukoshi1507). The Spleen font is BSD-2-Clause, © Frederic Cambus
+([license](crates/pupin-ui/assets/fonts/LICENSE.spleen)).
