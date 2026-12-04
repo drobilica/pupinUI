@@ -51,17 +51,26 @@ pub struct Battery {
     pub current_ma: Option<i32>,
     pub temp_c10: Option<i32>,
     pub cycles: Option<u32>,
+    /// Some power supply reports `online` (a charger or USB is plugged in).
+    pub supply_online: bool,
 }
 
 impl Battery {
     pub fn charging(&self) -> bool {
         matches!(self.status.as_str(), "Charging" | "Full")
     }
+
+    /// Plugged in, whether or not the battery is taking charge right now.
+    pub fn external_power(&self) -> bool {
+        self.supply_online || matches!(self.status.as_str(), "Charging" | "Full" | "Not charging")
+    }
 }
 
 /// The first power supply with a capacity (the bq27220 on the CardputerZero).
 pub fn battery() -> Option<Battery> {
-    sysfs::class("power_supply").iter().find_map(|s| {
+    let supplies = sysfs::class("power_supply");
+    let supply_online = supplies.iter().any(|s| sysfs::read::<u32>(s.join("online")) == Some(1));
+    supplies.iter().find_map(|s| {
         let pct: u8 = sysfs::read(s.join("capacity"))?;
         Some(Battery {
             pct: pct.min(100),
@@ -70,6 +79,7 @@ pub fn battery() -> Option<Battery> {
             current_ma: sysfs::read::<i32>(s.join("current_now")).map(|ua| ua / 1000),
             temp_c10: sysfs::read(s.join("temp")),
             cycles: sysfs::read(s.join("cycle_count")),
+            supply_online,
         })
     })
 }

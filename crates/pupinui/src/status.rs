@@ -34,19 +34,42 @@ impl Dirs {
         Dirs { status: root.join("status"), toast: root.join("toast") }
     }
 
+    /// Makes the folders, refusing any that is not a real folder of this user with mode 700:
+    /// the fallback root lives in /tmp, where someone else could have put it first.
     pub fn create(&self) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
-        for d in [&self.status, &self.toast] {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
+        let make = |d: &Path| match std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d) {
+            Ok(()) => private_dir(d),
+            Err(e) => Err(e),
+        };
+        if let Some(root) = self.status.parent() {
+            make(root)?;
         }
-        Ok(())
+        make(&self.status)?;
+        make(&self.toast)
     }
+}
+
+fn private_dir(d: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(d)?;
+    // SAFETY: getuid cannot fail.
+    let me = unsafe { libc::getuid() };
+    if !m.file_type().is_dir() || m.uid() != me || m.mode() & 0o077 != 0 {
+        return Err(std::io::Error::other(format!("{} is not a mode 700 folder of this user", d.display())));
+    }
+    Ok(())
 }
 
 /// The first line of a status or toast file: printable, at most [`LINE_MAX`] characters.
 pub fn read_line(path: &Path) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buf = Vec::new();
-    std::fs::File::open(path).ok()?.take(512).read_to_end(&mut buf).ok()?;
+    f.take(512).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
     let line: String = text.lines().next()?.chars().filter(|c| !c.is_control()).take(LINE_MAX).collect();
     let line = line.trim();
@@ -55,7 +78,7 @@ pub fn read_line(path: &Path) -> Option<String> {
 
 /// A file name an app may publish under: no path tricks, no temporary files.
 pub fn valid_id(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('.') && !name.contains('/') && !name.ends_with(".tmp") && !name.ends_with('~')
+    crate::registry::valid_id(name) && !name.ends_with(".tmp")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,7 +103,7 @@ enum Kind {
 }
 
 impl Watcher {
-    pub fn start(dirs: &Dirs, app_dirs: &[PathBuf]) -> std::io::Result<Watcher> {
+    pub fn start(dirs: Option<&Dirs>, app_dirs: &[PathBuf]) -> std::io::Result<Watcher> {
         // SAFETY: inotify_init1 returns a new descriptor or -1.
         let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if raw < 0 {
@@ -89,8 +112,10 @@ impl Watcher {
         // SAFETY: `raw` is a fresh descriptor owned from here on.
         let mut w = Watcher { fd: unsafe { OwnedFd::from_raw_fd(raw) }, watches: Vec::new() };
         let written = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO;
-        w.add(&dirs.status, written | libc::IN_DELETE | libc::IN_MOVED_FROM, Kind::Status);
-        w.add(&dirs.toast, written, Kind::Toast);
+        if let Some(dirs) = dirs {
+            w.add(&dirs.status, written | libc::IN_DELETE | libc::IN_MOVED_FROM, Kind::Status);
+            w.add(&dirs.toast, written, Kind::Toast);
+        }
         for d in app_dirs {
             w.add(d, written | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_CREATE, Kind::Apps);
         }
@@ -176,8 +201,29 @@ mod tests {
         std::fs::write(&p, "\n\n").unwrap();
         assert_eq!(read_line(&p), None);
         assert_eq!(read_line(&d.join("missing")), None);
+        std::os::unix::fs::symlink(&p, d.join("link")).unwrap();
+        assert_eq!(read_line(&d.join("link")), None, "symlinks are not followed");
+        std::fs::create_dir(d.join("sub")).unwrap();
+        assert_eq!(read_line(&d.join("sub")), None);
         assert!(valid_id("rftool") && !valid_id(".rftool.tmp") && !valid_id("x.tmp") && !valid_id(""));
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_runtime_folder_must_be_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("private");
+        Dirs::under(&root).create().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Dirs::under(&root).create().is_err());
+        let _ = std::fs::remove_dir_all(&root);
+        let target = tmp("private-target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&target, &root).unwrap();
+        assert!(Dirs::under(&root).create().is_err(), "a symlinked root is refused");
+        let _ = std::fs::remove_file(&root);
+        let _ = std::fs::remove_dir_all(target);
     }
 
     #[test]
@@ -187,7 +233,7 @@ mod tests {
         dirs.create().unwrap();
         let apps = root.join("apps");
         std::fs::create_dir_all(&apps).unwrap();
-        let w = Watcher::start(&dirs, std::slice::from_ref(&apps)).unwrap();
+        let w = Watcher::start(Some(&dirs), std::slice::from_ref(&apps)).unwrap();
         assert!(w.changes().is_empty());
         std::fs::write(dirs.status.join(".app.tmp"), "ready").unwrap();
         std::fs::rename(dirs.status.join(".app.tmp"), dirs.status.join("app")).unwrap();

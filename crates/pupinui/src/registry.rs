@@ -5,6 +5,15 @@ use std::path::{Path, PathBuf};
 pub const NATIVE_DIR: &str = "/usr/share/pupinui/apps";
 pub const APPLAUNCH_DIR: &str = "/usr/share/APPLaunch/applications";
 const APPLAUNCH_BASE: &str = "/usr/share/APPLaunch";
+const FILE_MAX: u64 = 64 * 1024;
+const NAME_MAX: usize = 64;
+const COMMENT_MAX: usize = 128;
+
+/// An app id: the .desktop file name without the extension, also a status file name and a
+/// word in settings.txt's order line.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && !id.starts_with('.') && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
 
 /// Where .desktop files are read from, first one wins on a clashing id.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,12 +57,16 @@ pub fn scan(sources: &[Source]) -> Vec<App> {
         let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "desktop")).collect();
         files.sort();
         for path in files {
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()).filter(|s| valid_id(s)).map(str::to_string) else { continue };
             if apps.iter().any(|(_, a)| a.id == id) {
                 continue;
             }
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if !meta.is_file() || meta.len() > FILE_MAX {
+                continue;
+            }
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            let installed = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            let installed = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
             if let Some(app) = parse(&id, &text, &src.base) {
                 apps.push((installed, app));
             }
@@ -98,23 +111,33 @@ pub fn parse(id: &str, text: &str, base: &Path) -> Option<App> {
     let icon = val("X-Pupin-Icon").or(val("Icon")).filter(|i| i.ends_with(".png")).map(|i| base.join(i));
     Some(App {
         id: id.to_string(),
-        name: val("Name").unwrap_or(id).to_string(),
-        comment: val("Comment").unwrap_or("").to_string(),
+        name: val("Name").unwrap_or(id).chars().take(NAME_MAX).collect(),
+        comment: val("Comment").unwrap_or("").chars().take(COMMENT_MAX).collect(),
         exec,
         icon,
-        status_id: val("X-Pupin-Status").unwrap_or(id).to_string(),
+        status_id: val("X-Pupin-Status").filter(|s| valid_id(s)).unwrap_or(id).to_string(),
         cwd: base.to_path_buf(),
     })
 }
 
-/// The command that starts `app` in its own process group, with the status and toast
-/// folders in its environment. Signals pupinUI blocks or ignores are reset for the app:
-/// not every libc's spawn does that.
-pub fn command(app: &App, status: &Path, toast: &Path) -> std::process::Command {
+/// The command that starts `app` in its own process group, stdin from /dev/null, with the
+/// status and toast folders in its environment.
+pub fn command(app: &App, dirs: Option<&crate::status::Dirs>) -> std::process::Command {
     use std::os::unix::process::CommandExt;
     let cwd = if app.cwd.is_dir() { app.cwd.clone() } else { std::env::var_os("HOME").map(Into::into).unwrap_or_else(|| "/".into()) };
     let mut c = std::process::Command::new(&app.exec[0]);
-    c.args(&app.exec[1..]).current_dir(cwd).env("PUPINUI_STATUS_DIR", status).env("PUPINUI_TOAST_DIR", toast).env("PUPINUI_APP_ID", &app.status_id).process_group(0);
+    c.args(&app.exec[1..]).current_dir(cwd).stdin(std::process::Stdio::null()).env("PUPINUI_APP_ID", &app.status_id).process_group(0);
+    if let Some(d) = dirs {
+        c.env("PUPINUI_STATUS_DIR", &d.status).env("PUPINUI_TOAST_DIR", &d.toast);
+    }
+    reset_signals(&mut c);
+    c
+}
+
+/// Signals pupinUI blocks or ignores go back to normal in the child: not every libc's spawn
+/// does that.
+pub fn reset_signals(c: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         c.pre_exec(|| {
@@ -127,7 +150,6 @@ pub fn command(app: &App, status: &Path, toast: &Path) -> std::process::Command 
             Ok(())
         });
     }
-    c
 }
 
 /// An `Exec=` value as arguments: double quotes group, backslash escapes inside them, and
@@ -215,7 +237,7 @@ mod tests {
                 libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
             }
             let app = parse("t", "[Desktop Entry]\nExec=grep -E \"SigBlk|SigIgn\" /proc/self/status\n", Path::new("/")).unwrap();
-            let out = command(&app, Path::new("/tmp"), Path::new("/tmp")).output().unwrap();
+            let out = command(&app, None).stdout(std::process::Stdio::piped()).output().unwrap();
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
                 let mask = u64::from_str_radix(line.split_whitespace().nth(1).unwrap(), 16).unwrap();
@@ -226,6 +248,22 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn odd_ids_and_huge_files_are_skipped() {
+        assert!(valid_id("rf-heatmap_2.0") && !valid_id(".hidden") && !valid_id("a,b") && !valid_id("a b") && !valid_id("") && !valid_id(&"x".repeat(65)));
+        let dir = std::env::temp_dir().join(format!("pupinui-odd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str| format!("[Desktop Entry]\nName={name}\nExec=true\nX-Pupin-Status=../x\n");
+        std::fs::write(dir.join("ok.desktop"), entry(&"N".repeat(100))).unwrap();
+        std::fs::write(dir.join("a,b.desktop"), entry("comma")).unwrap();
+        std::fs::write(dir.join("big.desktop"), entry("big") + &"#".repeat(70 * 1024)).unwrap();
+        let apps = scan(&[Source::native(&dir)]);
+        assert_eq!(apps.len(), 1);
+        assert_eq!((apps[0].id.as_str(), apps[0].name.chars().count(), apps[0].status_id.as_str()), ("ok", 64, "ok"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

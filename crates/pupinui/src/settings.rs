@@ -60,7 +60,7 @@ impl Settings {
                 }
                 "brightness" => s.brightness = v.parse::<u8>().map(clamp_brightness).unwrap_or(s.brightness),
                 "screen_off" => s.screen_off = v.parse().unwrap_or(s.screen_off),
-                "order" => s.order = v.split(',').map(str::trim).filter(|i| !i.is_empty()).map(String::from).collect(),
+                "order" => s.order = v.split(',').map(str::trim).filter(|i| valid_entry(i)).map(String::from).collect(),
                 "bridge" => s.bridge = on(v),
                 "key_clicks" => s.key_clicks = on(v),
                 "wifi_idle" => s.wifi_idle = v.parse().unwrap_or(s.wifi_idle),
@@ -89,15 +89,24 @@ impl Settings {
         std::fs::read_to_string(path).map(|t| Settings::parse(&t)).unwrap_or_default()
     }
 
-    /// Written through a temporary file, so a power cut leaves the old or the new file.
+    /// Written through a synced temporary file, so a power cut leaves the old or the new file.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        use std::io::Write;
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.write())?;
-        std::fs::rename(tmp, path)
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(self.write().as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(tmp, path)?;
+        std::fs::File::open(dir)?.sync_all()
     }
+}
+
+/// An app id or a built-in (`:settings`, `:terminal`) in the order line.
+fn valid_entry(id: &str) -> bool {
+    crate::registry::valid_id(id.strip_prefix(':').unwrap_or(id))
 }
 
 pub fn clamp_brightness(v: u8) -> u8 {
@@ -153,6 +162,7 @@ mod tests {
         assert_eq!(s.theme, Settings::default().theme);
         assert_eq!(s.layout, Layout::Grid);
         assert_eq!(s.brightness, 100);
+        assert_eq!(Settings::parse("order: :settings, ok-app, ../x, a b, ,:terminal\n").order, [":settings", "ok-app", ":terminal"]);
         assert_eq!(clamp_brightness(7), 10);
         assert_eq!(clamp_brightness(57), 50);
     }

@@ -57,7 +57,8 @@ pub fn spans_width(parts: &[(&str, Tone)]) -> i32 {
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-static BATTERY: AtomicU8 = AtomicU8::new(100);
+static BATTERY: AtomicU8 = AtomicU8::new(NO_GAUGE);
+const NO_GAUGE: u8 = u8::MAX;
 static CHARGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DEBUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -72,8 +73,9 @@ pub fn set_debug(on: bool) {
     DEBUG.store(on, Ordering::Relaxed);
 }
 
-pub fn set_battery(pct: u8, charging: bool) {
-    BATTERY.store(pct.min(100), Ordering::Relaxed);
+/// None when there is no fuel gauge: the status bar shows "--".
+pub fn set_battery(pct: Option<u8>, charging: bool) {
+    BATTERY.store(pct.map_or(NO_GAUGE, |p| p.min(100)), Ordering::Relaxed);
     CHARGING.store(charging, Ordering::Relaxed);
 }
 
@@ -81,15 +83,19 @@ const BOLT: [(i32, i32); 7] = [(3, 2), (2, 2), (1, 2), (0, 5), (2, 2), (1, 2), (
 
 pub fn battery(c: &mut Canvas, th: &Theme) -> i32 {
     let f = &fonts().s;
-    let pct = BATTERY.load(Ordering::Relaxed) as i32;
-    let col = if pct <= 15 { th.tx } else { th.text };
-    let text = format!("{pct}%");
+    let raw = BATTERY.load(Ordering::Relaxed);
+    let known = raw != NO_GAUGE;
+    let pct = if known { raw as i32 } else { 0 };
+    let col = if !known { th.dim } else if pct <= 15 { th.tx } else { th.text };
+    let text = if known { format!("{pct}%") } else { "--".into() };
     let tx = W - PAD - f.width(&text);
     f.draw(c, tx, 0, &text, col);
     let ix = tx - 17;
     c.round_stroke(ix, 4, 13, 8, 1, 1, th.dim);
     c.fill(ix + 13, 6, 2, 4, th.dim);
-    c.fill(ix + 2, 6, (pct * 9 / 100).max(1), 4, col);
+    if known {
+        c.fill(ix + 2, 6, (pct * 9 / 100).max(1), 4, col);
+    }
     if CHARGING.load(Ordering::Relaxed) {
         let bx = ix - 8;
         for (row, &(x, w)) in BOLT.iter().enumerate() {

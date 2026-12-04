@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 pub const REPEAT_DELAY: Duration = Duration::from_millis(350);
 pub const REPEAT_EVERY: Duration = Duration::from_millis(70);
+pub const REPEAT_MAX: Duration = Duration::from_secs(10);
 const EVENT_SIZE: usize = 24;
 const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
 
@@ -20,8 +21,15 @@ pub struct Keyboard {
     file: File,
     shift: bool,
     buf: Vec<u8>,
-    held: Option<(u16, Key)>,
+    held: Option<(u16, Key, Instant)>,
     repeat_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Press {
+    pub key: Key,
+    /// Made up by the software autorepeat of a held key.
+    pub repeat: bool,
 }
 
 /// The tca8418's event device, found by its driver name.
@@ -38,9 +46,18 @@ impl Keyboard {
     pub fn open() -> io::Result<Self> {
         let path = find().ok_or_else(|| io::Error::other("tca8418 keyboard not found"))?;
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path)?;
-        let mut kb = Keyboard { file, shift: false, buf: Vec::new(), held: None, repeat_at: None };
+        let mut kb = Keyboard::from_file(file);
         kb.grab(true)?;
         Ok(kb)
+    }
+
+    fn from_file(file: File) -> Keyboard {
+        Keyboard { file, shift: false, buf: Vec::new(), held: None, repeat_at: None }
+    }
+
+    /// The held key stops repeating until it is pressed again.
+    pub fn cancel_repeat(&mut self) {
+        self.repeat_at = None;
     }
 
     pub fn grab(&mut self, on: bool) -> io::Result<()> {
@@ -67,8 +84,9 @@ impl Keyboard {
         self.repeat_at
     }
 
-    /// Keys pressed since the last call, and a repeat of the held key when it is due.
-    pub fn read(&mut self, now: Instant) -> Vec<Key> {
+    /// Keys pressed since the last call, and a repeat of the held key when it is due. A key
+    /// held longer than [`REPEAT_MAX`] stops repeating.
+    pub fn read(&mut self, now: Instant) -> Vec<Press> {
         let mut chunk = [0u8; EVENT_SIZE * 16];
         while let Ok(n @ 1..) = self.file.read(&mut chunk) {
             self.buf.extend_from_slice(&chunk[..n]);
@@ -80,15 +98,19 @@ impl Keyboard {
             let kind = u16::from_le_bytes([ev[16], ev[17]]);
             let code = u16::from_le_bytes([ev[18], ev[19]]);
             let value = i32::from_le_bytes([ev[20], ev[21], ev[22], ev[23]]);
-            if let Some(k) = self.event(kind, code, value, now) {
-                keys.push(k);
+            if let Some(key) = self.event(kind, code, value, now) {
+                keys.push(Press { key, repeat: false });
             }
         }
-        if let (Some((_, k)), Some(at)) = (self.held, self.repeat_at)
+        if let (Some((_, key, since)), Some(at)) = (self.held, self.repeat_at)
             && now >= at
         {
-            keys.push(k);
-            self.repeat_at = Some((at + REPEAT_EVERY).max(now));
+            if now >= since + REPEAT_MAX {
+                self.repeat_at = None;
+            } else {
+                keys.push(Press { key, repeat: true });
+                self.repeat_at = Some((at + REPEAT_EVERY).max(now));
+            }
         }
         keys
     }
@@ -101,7 +123,7 @@ impl Keyboard {
             self.shift = value != 0;
             return None;
         }
-        if value == 0 && self.held.is_some_and(|(c, _)| c == code) {
+        if value == 0 && self.held.is_some_and(|(c, _, _)| c == code) {
             self.held = None;
             self.repeat_at = None;
         }
@@ -109,7 +131,7 @@ impl Keyboard {
             return None;
         }
         let k = map_key(code, self.shift);
-        self.held = k.map(|k| (code, k));
+        self.held = k.map(|k| (code, k, now));
         self.repeat_at = (k.is_some() && repeats(code)).then(|| now + REPEAT_DELAY);
         k
     }
@@ -185,5 +207,20 @@ mod tests {
         assert_eq!(map_key(225, false), Some(Key::BrightnessUp));
         assert_eq!(map_key(99, false), Some(Key::Screenshot));
         assert_eq!(map_key(999, false), None);
+    }
+
+    #[test]
+    fn held_keys_repeat_for_at_most_ten_seconds() {
+        let mut kb = Keyboard::from_file(File::open("/dev/null").unwrap());
+        let t0 = Instant::now();
+        assert_eq!(kb.event(1, 106, 1, t0), Some(Key::Right));
+        assert!(kb.read(t0 + Duration::from_millis(100)).is_empty());
+        assert_eq!(kb.read(t0 + REPEAT_DELAY), vec![Press { key: Key::Right, repeat: true }]);
+        assert!(kb.read(t0 + REPEAT_MAX).is_empty());
+        assert_eq!(kb.repeat_at(), None);
+        kb.event(1, 106, 0, t0 + REPEAT_MAX);
+        kb.event(1, 103, 1, t0 + REPEAT_MAX);
+        kb.cancel_repeat();
+        assert!(kb.read(t0 + REPEAT_MAX + REPEAT_DELAY).is_empty());
     }
 }

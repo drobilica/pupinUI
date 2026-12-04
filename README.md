@@ -79,9 +79,15 @@ The Fn shortcuts only work while pupinUI has the screen; a running app gets ever
 
 After the screen-off time (Settings → Display) the screen dims to 20%, then goes dark 10 s
 later. Any key wakes it, and that key does nothing else. While the screen is off pupinUI
-does no work at all: no timers, no redraws, no file watching. At 15% battery it shows a
-warning and the battery turns red; at 3% it counts down 10 s and powers off cleanly,
-unless a charger is plugged in.
+does no work at all: no timers, no redraws, no file watching. A held key repeats for at
+most 10 s and does not keep the screen on.
+
+At 15% battery it shows a warning once and the battery turns red; the warning comes back
+after charging or above 18%. At 3% (two readings 5 s apart, and a cell voltage that
+agrees) it counts down 10 s and powers off cleanly. Plugging in a charger stops the
+countdown, and so does the gauge reading above 3% again. If power off fails, it is not
+tried again until the battery has charged. This also works while an app is running: the
+app is asked to quit first.
 
 ## Apps
 
@@ -107,7 +113,12 @@ Entries in `/usr/share/APPLaunch/applications/` are shown too, read-only.
 
 When the user opens an app, pupinUI stops drawing, releases the keyboard and waits. When
 the app exits it takes the keyboard back, resets the panel and redraws. One app runs at a
-time. If the app crashes or exits with an error, a message says so.
+time, in its own process group, with stdin from `/dev/null`. If it crashes or exits with
+an error, a message says so. When pupinUI is stopped, or the battery is empty, the app's
+process group gets SIGTERM and, 3 s later, SIGKILL.
+
+An app id (the file name) may use letters, digits, `.`, `_` and `-`. Files over 64 KiB are
+skipped; names are cut at 64 characters.
 
 ### Status lines and messages
 
@@ -119,8 +130,9 @@ the app in its environment:
 | `$XDG_RUNTIME_DIR/pupinui/status/<id>` | `PUPINUI_STATUS_DIR` | the tile's status line |
 | `$XDG_RUNTIME_DIR/pupinui/toast/<id>` | `PUPINUI_TOAST_DIR` | a short message at the top |
 
-Only the first line is used, up to 40 characters. Write to a temporary name and rename it
-into place. `PUPINUI_APP_ID` holds the app's `<id>`. Files are read when they change, only
+Only the first line is used, up to 40 characters, from a regular file (symlinks are
+ignored). Write to a temporary name and rename it into place. The folders must belong to
+the user with mode 700, or pupinUI does without them. `PUPINUI_APP_ID` holds the app's `<id>`. Files are read when they change, only
 while the screen is on. Status lines changed while it is off show up when it wakes;
 messages sent while it is off are dropped, and each message is shown once.
 
@@ -161,8 +173,10 @@ framebuffer, input and backlight.
 
 ### Driving it remotely
 
-With `PUPINUI_BRIDGE=1` (or `bridge: on`), pupinUI listens on TCP port 7879 for key
-presses, screen text and screenshots, with a token from `~/.config/pupinui/bridge-token`:
+With `PUPINUI_BRIDGE=1` (or `bridge: on`), pupinUI listens on 127.0.0.1, TCP port 7879,
+for key presses, screen text and screenshots, with a token from
+`~/.config/pupinui/bridge-token`. `ctl` reaches it through an SSH tunnel and reads the
+token over SSH:
 
 ```sh
 pupinui ctl user@device right right enter wait:500 text shot:home.png

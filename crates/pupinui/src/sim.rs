@@ -34,7 +34,7 @@ pub fn run() -> Result<(), String> {
     } else {
         None
     };
-    let mut watcher = Watcher::start(&dirs, &app.app_dirs()).ok();
+    let mut watcher = Watcher::start(Some(&dirs), &app.app_dirs()).ok();
     let mut canvas = Canvas::new();
     let mut lit = app.light;
     while win.is_open() {
@@ -57,7 +57,7 @@ pub fn run() -> Result<(), String> {
             if app.light == Light::Off {
                 watcher = None;
             } else if lit == Light::Off {
-                watcher = Watcher::start(&dirs, &app.app_dirs()).ok();
+                watcher = Watcher::start(Some(&dirs), &app.app_dirs()).ok();
                 app.refresh_all(now);
             }
             lit = app.light;
@@ -70,10 +70,12 @@ pub fn run() -> Result<(), String> {
             let r = app::save_screenshot(&canvas);
             app.shot_saved(r, now);
         }
-        if let Some(i) = app.launch.take() {
-            let a = &app.apps[i];
-            let r = registry::command(a, &dirs.status, &dirs.toast).status();
-            app.app_finished(i, r, Instant::now());
+        if let Some(id) = app.launch.take()
+            && let Some(a) = app.apps.iter().find(|a| a.id == id).cloned()
+        {
+            app.app_started();
+            let r = registry::command(&a, Some(&dirs)).status();
+            app.app_finished(&id, r, Instant::now());
         }
         if app.power.take().is_some() {
             app.power_failed(&"not in the simulator", now);

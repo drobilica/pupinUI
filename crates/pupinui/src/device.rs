@@ -11,10 +11,16 @@ use pupin_ui::power::Backlight;
 use pupin_ui::Canvas;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 const SIGNALS: [i32; 4] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGCHLD];
+/// An app asked to stop gets this long before SIGKILL.
+const KILL_AFTER: Duration = Duration::from_secs(3);
+/// While an app runs, the fuel gauge is read at least this often besides its uevents.
+const BATTERY_POLL: Duration = Duration::from_secs(60);
+const POWER_WAIT: Duration = Duration::from_secs(10);
+const KEYBOARD_WAIT: Duration = Duration::from_secs(5);
 
 fn check(r: i32) -> io::Result<OwnedFd> {
     if r < 0 {
@@ -93,7 +99,9 @@ fn uevent_socket() -> io::Result<OwnedFd> {
     }
 }
 
-/// Whether any waiting uevent is about a power supply.
+/// Whether any waiting uevent is about a power supply. Every uevent wakes the loop (a socket
+/// filter cannot find SUBSYSTEM= at its varying offset), but the others are dropped here
+/// without a redraw.
 fn power_uevents(fd: &OwnedFd) -> bool {
     let mut any = false;
     let mut buf = [0u8; 4096];
@@ -116,25 +124,41 @@ fn pfd(fd: Option<RawFd>) -> libc::pollfd {
     libc::pollfd { fd: fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 }
 }
 
+/// Early at boot the keyboard may not be there yet, or the previous owner may still hold it.
+fn open_keyboard() -> io::Result<Keyboard> {
+    let until = Instant::now() + KEYBOARD_WAIT;
+    loop {
+        match Keyboard::open() {
+            Ok(kb) => return Ok(kb),
+            Err(e) if Instant::now() >= until => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+}
+
 pub fn run() -> io::Result<()> {
     let sigfd = signal_fd()?;
     let mut fb = Framebuffer::open()?;
     if let Err(e) = fb.reset_panel() {
         eprintln!("pupinui: panel reset: {e}");
     }
-    let mut kb = Keyboard::open()?;
+    let mut kb = open_keyboard()?;
     let mut backlight = Backlight::open();
     let cfg = settings::config_dir();
     let settings_path = cfg.join("settings.txt");
     let settings = Settings::load(&settings_path);
     let dirs = Dirs::under(&status::runtime_dir());
-    if let Err(e) = dirs.create() {
-        eprintln!("pupinui: {}: {e}", dirs.status.display());
-    }
+    let dirs = match dirs.create() {
+        Ok(()) => Some(dirs),
+        Err(e) => {
+            eprintln!("pupinui: no status files: {e}");
+            None
+        }
+    };
     let bridge_on = settings.bridge || std::env::var("PUPINUI_BRIDGE").is_ok_and(|v| v == "1");
     let now = Instant::now();
     let mut app = App::new(
-        Config { settings, settings_path: Some(settings_path), sources: registry::sources(), dirs: Some(dirs.clone()), probe: Box::new(RealProbe) },
+        Config { settings, settings_path: Some(settings_path), sources: registry::sources(), dirs: dirs.clone(), probe: Box::new(RealProbe) },
         now,
     );
     let timer = Timer::new()?;
@@ -148,18 +172,18 @@ pub fn run() -> io::Result<()> {
             // SAFETY: an 8-byte write to the process-long eventfd.
             unsafe { libc::write(wake_fd, one.as_ptr().cast(), 8) };
         };
-        match pupin_ui::bridge::token(&cfg).and_then(|t| pupin_ui::bridge::Server::start(("0.0.0.0", crate::BRIDGE_PORT), crate::BRIDGE_MAGIC, t, wake)) {
+        match pupin_ui::bridge::token(&cfg).and_then(|t| pupin_ui::bridge::Server::start(("127.0.0.1", crate::BRIDGE_PORT), crate::BRIDGE_MAGIC, t, wake)) {
             Ok(s) => bridge = Some(s),
             Err(e) => eprintln!("pupinui: bridge: {e}"),
         }
     }
-    let start_watch = |app: &App| Watcher::start(&dirs, &app.app_dirs()).map_err(|e| eprintln!("pupinui: inotify: {e}")).ok();
+    let start_watch = |app: &App| Watcher::start(dirs.as_ref(), &app.app_dirs()).map_err(|e| eprintln!("pupinui: inotify: {e}")).ok();
     let mut watcher = start_watch(&app);
     app.refresh_all(now);
     let mut canvas = Canvas::new();
     let mut lit = app.light;
-    let mut quit = false;
-    while !quit {
+    let mut power_job: Option<PowerJob> = None;
+    let result = loop {
         let now = Instant::now();
         app.tick(now);
         if app.light != lit {
@@ -176,7 +200,9 @@ pub fn run() -> io::Result<()> {
         }
         if app.light != Light::Off && app.needs_draw() {
             app.draw(&mut canvas);
-            fb.present(&canvas)?;
+            if let Err(e) = fb.present(&canvas) {
+                break Err(e);
+            }
         }
         if std::mem::take(&mut app.shot) {
             let r = app::save_screenshot(&canvas);
@@ -186,9 +212,11 @@ pub fn run() -> io::Result<()> {
         if let Some(b) = &bridge {
             b.publish(&canvas, || app.text_dump(&canvas));
         }
-        if let Some(i) = app.launch.take() {
+        if let Some(id) = app.launch.take() {
+            let Some(entry) = app.apps.iter().find(|a| a.id == id).cloned() else { continue };
             drop(watcher.take());
-            let (outcome, stop) = launch(&app.apps[i], &dirs, &mut kb, &sigfd);
+            app.app_started();
+            let (outcome, stop) = launch(&entry, &mut app, dirs.as_ref(), &mut kb, &sigfd, uevents.as_ref(), &timer);
             if let Err(e) = kb.grab(true) {
                 eprintln!("pupinui: keyboard grab: {e}");
             }
@@ -203,17 +231,32 @@ pub fn run() -> io::Result<()> {
                 b.keys_discard();
             }
             watcher = start_watch(&app);
-            app.app_finished(i, outcome, Instant::now());
-            quit = stop;
-            continue;
-        }
-        if let Some(p) = app.power.take() {
-            if let Err(e) = power(p) {
-                app.power_failed(&e, now);
+            app.app_finished(&id, outcome, Instant::now());
+            if stop {
+                break Ok(());
             }
             continue;
         }
-        timer.arm(earliest(app.next_deadline(now), kb.repeat_at()), now);
+        if let Some(p) = app.power.take() {
+            match PowerJob::start(p, false, now).or_else(|_| PowerJob::start(p, true, now)) {
+                Ok(j) => power_job = Some(j),
+                Err(e) => {
+                    app.power_failed(&e, now);
+                    continue;
+                }
+            }
+        }
+        if let Some(job) = power_job.take() {
+            match job.progress(now) {
+                Ok(j) => power_job = j,
+                Err(e) => {
+                    app.power_failed(&e, now);
+                    continue;
+                }
+            }
+        }
+        let next = earliest(earliest(app.next_deadline(now), kb.repeat_at()), power_job.as_ref().map(|j| j.deadline));
+        timer.arm(next, now);
         let mut fds = [
             pfd(Some(kb.as_raw_fd())),
             pfd(Some(sigfd.as_raw_fd())),
@@ -225,15 +268,26 @@ pub fn run() -> io::Result<()> {
         poll(&mut fds);
         let now = Instant::now();
         let ready = |i: usize| fds[i].revents != 0;
-        if ready(1) {
-            quit = signals(&sigfd).iter().any(|s| *s != libc::SIGCHLD);
+        if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            break Err(io::Error::other("the keyboard went away"));
+        }
+        if ready(1) && signals(&sigfd).iter().any(|s| *s != libc::SIGCHLD) {
+            break Ok(());
         }
         if ready(2) {
             drain(timer.0.as_raw_fd());
         }
         if ready(0) || kb.repeat_at().is_some_and(|t| t <= now) {
-            for k in kb.read(now) {
-                app.key(k, now);
+            for p in kb.read(now) {
+                if p.repeat {
+                    app.key_repeat(p.key, now);
+                } else {
+                    let was_on = app.light == Light::On;
+                    app.key(p.key, now);
+                    if !was_on {
+                        kb.cancel_repeat();
+                    }
+                }
             }
         }
         if ready(3)
@@ -254,7 +308,7 @@ pub fn run() -> io::Result<()> {
                 }
             }
         }
-    }
+    };
     app.save_settings();
     drop(bridge);
     canvas.px.fill(0);
@@ -262,7 +316,7 @@ pub fn run() -> io::Result<()> {
     if let Some(b) = &backlight {
         b.restore();
     }
-    Ok(())
+    result
 }
 
 fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
@@ -272,52 +326,165 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     }
 }
 
-/// Runs `app` with the keyboard released and waits for it; true when pupinUI was asked to stop
-/// meanwhile (the app got SIGTERM first).
-fn launch(app: &registry::App, dirs: &Dirs, kb: &mut Keyboard, sigfd: &OwnedFd) -> (io::Result<ExitStatus>, bool) {
+fn signal_group(group: i32, sig: i32) -> bool {
+    // SAFETY: signalling a process group we started.
+    unsafe { libc::kill(-group, sig) == 0 }
+}
+
+/// Runs `entry` with the keyboard released and waits for it, still watching the battery. The
+/// app gets SIGTERM, then SIGKILL [`KILL_AFTER`] later, when pupinUI is asked to stop or the
+/// battery is empty. True when pupinUI should stop.
+fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Keyboard, sigfd: &OwnedFd, uevents: Option<&OwnedFd>, timer: &Timer) -> (io::Result<ExitStatus>, bool) {
     if let Err(e) = kb.grab(false) {
         eprintln!("pupinui: keyboard release: {e}");
     }
-    let spawned = registry::command(app, &dirs.status, &dirs.toast).spawn();
-    let mut child = match spawned {
+    let mut child = match registry::command(entry, dirs).spawn() {
         Ok(c) => c,
         Err(e) => {
             kb.discard();
             return (Err(e), false);
         }
     };
-    let pid = child.id() as i32;
-    let mut stop = false;
+    let group = child.id() as i32;
+    let (mut quit, mut stopping) = (false, false);
+    let mut kill_at = None;
+    let mut read_at = Instant::now() + BATTERY_POLL;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Ok(s),
             Ok(None) => {}
             Err(e) => break Err(e),
         }
-        let mut fds = [pfd(Some(sigfd.as_raw_fd()))];
+        let now = Instant::now();
+        if kill_at.is_some_and(|t| now >= t) {
+            signal_group(group, libc::SIGKILL);
+            kill_at = None;
+        }
+        timer.arm(earliest(kill_at, earliest(Some(read_at), app.battery_deadline())), now);
+        let mut fds = [pfd(Some(sigfd.as_raw_fd())), pfd(Some(timer.0.as_raw_fd())), pfd(uevents.map(|u| u.as_raw_fd()))];
         poll(&mut fds);
-        if signals(sigfd).iter().any(|s| *s != libc::SIGCHLD) {
+        let now = Instant::now();
+        let mut stop = false;
+        if fds[0].revents != 0 && signals(sigfd).iter().any(|s| *s != libc::SIGCHLD) {
+            quit = true;
             stop = true;
-            // SAFETY: signalling the app's own process group.
-            unsafe { libc::kill(-pid, libc::SIGTERM) };
+        }
+        if fds[1].revents != 0 {
+            drain(timer.0.as_raw_fd());
+        }
+        let power = fds[2].revents != 0 && uevents.is_some_and(power_uevents);
+        if power || now >= read_at || app.battery_deadline().is_some_and(|t| now >= t) {
+            read_at = now + BATTERY_POLL;
+            app.battery_check(now);
+            stop |= app.counting();
+        }
+        if stop && !stopping {
+            stopping = true;
+            signal_group(group, libc::SIGTERM);
+            kill_at = Some(now + KILL_AFTER);
         }
     };
+    end_group(group);
     kb.discard();
-    (status, stop)
+    (status, quit)
 }
 
-fn power(p: Power) -> io::Result<()> {
-    let verb = if p == Power::Off { "poweroff" } else { "reboot" };
-    let ok = |c: &mut Command| c.status().is_ok_and(|s| s.success());
-    if ok(Command::new("systemctl").arg(verb)) || ok(Command::new("sudo").args(["-n", "systemctl", verb])) {
-        return Ok(());
+/// What the app left behind in its process group gets SIGTERM, and SIGKILL a second later.
+fn end_group(group: i32) {
+    if !signal_group(group, libc::SIGTERM) {
+        return;
     }
-    Err(io::Error::other(format!("systemctl {verb} failed")))
+    let until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+        if !signal_group(group, 0) {
+            return;
+        }
+    }
+    signal_group(group, libc::SIGKILL);
+}
+
+/// `systemctl poweroff|reboot`, then the same through `sudo -n`, each given [`POWER_WAIT`].
+struct PowerJob {
+    power: Power,
+    sudo: bool,
+    child: Child,
+    deadline: Instant,
+}
+
+impl PowerJob {
+    fn start(power: Power, sudo: bool, now: Instant) -> io::Result<PowerJob> {
+        let verb = if power == Power::Off { "poweroff" } else { "reboot" };
+        let mut c = if sudo { Command::new("sudo") } else { Command::new("systemctl") };
+        if sudo {
+            c.args(["-n", "systemctl"]);
+        }
+        c.args(["--no-ask-password", "--no-block", verb]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        registry::reset_signals(&mut c);
+        Ok(PowerJob { power, sudo, child: c.spawn()?, deadline: now + POWER_WAIT })
+    }
+
+    /// Ok(None) once the request went through, Ok(Some) while waiting, Err when it failed.
+    fn progress(mut self, now: Instant) -> io::Result<Option<PowerJob>> {
+        let failure = match self.child.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(None),
+            Ok(Some(s)) => format!("systemctl {s}"),
+            Ok(None) if now < self.deadline => return Ok(Some(self)),
+            Ok(None) => {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                "systemctl did not answer".to_string()
+            }
+            Err(e) => e.to_string(),
+        };
+        if self.sudo {
+            return Err(io::Error::other(failure));
+        }
+        PowerJob::start(self.power, true, now).map(Some).map_err(|_| io::Error::other(failure))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn job(cmd: &str, deadline: Instant) -> PowerJob {
+        let child = Command::new("sh").args(["-c", cmd]).stdout(Stdio::null()).spawn().unwrap();
+        PowerJob { power: Power::Off, sudo: true, child, deadline }
+    }
+
+    #[test]
+    fn power_commands_succeed_fail_or_time_out() {
+        let far = Instant::now() + Duration::from_secs(60);
+        let mut ok = job("exit 0", far);
+        ok.child.wait().unwrap();
+        assert!(matches!(ok.progress(Instant::now()), Ok(None)));
+        let mut bad = job("exit 1", far);
+        bad.child.wait().unwrap();
+        assert!(bad.progress(Instant::now()).is_err());
+        let slow = job("sleep 30", far);
+        let slow = slow.progress(Instant::now()).unwrap().expect("still waiting");
+        let pid = slow.child.id() as i32;
+        let e = slow.progress(far).err().unwrap();
+        assert!(e.to_string().contains("did not answer"));
+        // SAFETY: probing a pid we started and reaped.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "a stuck command is killed");
+    }
+
+    #[test]
+    fn leftovers_in_the_app_group_are_killed() {
+        use std::os::unix::process::CommandExt;
+        let mut leader = Command::new("sh").args(["-c", "trap '' TERM; sleep 30 & exit 0"]).process_group(0).spawn().unwrap();
+        let group = leader.id() as i32;
+        leader.wait().unwrap();
+        assert!(signal_group(group, 0), "the sleep is still in the group");
+        end_group(group);
+        let t0 = Instant::now();
+        while signal_group(group, 0) && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!signal_group(group, 0), "SIGKILL after it ignored SIGTERM");
+    }
 
     #[test]
     fn the_timer_fires_once_and_disarms() {

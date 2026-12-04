@@ -114,6 +114,8 @@ pub fn exited(name: &str, code: i32) -> String {
     format!("{name} exited with {code}")
 }
 
+pub const POWER_NO_ANSWER: &str = "nothing happened";
+
 pub fn power_failed(e: &dyn std::fmt::Display) -> String {
     format!("Power: {e}")
 }

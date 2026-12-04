@@ -24,8 +24,17 @@ pub const OFF_AFTER_DIM: Duration = Duration::from_secs(10);
 pub const TOAST: Duration = Duration::from_secs(2);
 pub const TOAST_ERROR: Duration = Duration::from_secs(4);
 pub const LOW_PCT: u8 = 15;
+/// The low-battery warning comes back only after charging or above this.
+pub const LOW_REARM_PCT: u8 = 18;
 pub const CRITICAL_PCT: u8 = 3;
+/// A critical reading counts once a second one agrees this much later.
+pub const CRITICAL_CONFIRM: Duration = Duration::from_secs(5);
+/// A gauge saying empty while the cell is above this is not believed.
+pub const CRITICAL_MAX_MV: u32 = 3700;
+const CRITICAL_REARM_PCT: u8 = CRITICAL_PCT + 3;
 pub const COUNTDOWN: Duration = Duration::from_secs(10);
+/// Still running this long after asking for power off: it did not happen.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const MOVE_KEY: Key = Key::Char('\u{10}');
 const ICON: usize = 64;
 
@@ -57,7 +66,7 @@ enum Screen {
     Settings { sel: usize },
     Page { page: Page, sel: usize },
     Countdown { until: Instant },
-    Stopping(Power),
+    Stopping { power: Power, since: Instant },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,7 +122,7 @@ pub struct FakeProbe {
 impl Default for FakeProbe {
     fn default() -> Self {
         FakeProbe {
-            battery: Some(Battery { pct: 66, status: "Discharging".into(), voltage_mv: Some(3850), current_ma: Some(-210), temp_c10: Some(312), cycles: Some(6) }),
+            battery: Some(Battery { pct: 66, status: "Discharging".into(), voltage_mv: Some(3850), current_ma: Some(-210), temp_c10: Some(312), cycles: Some(6), supply_online: false }),
             wifi: Wifi::Connected("home-ap".into()),
             bt: Bt::Connected(1),
         }
@@ -161,11 +170,15 @@ pub struct App {
     bt: Bt,
     about: About,
     low_warned: bool,
+    critical_seen: Option<Instant>,
+    /// A critical power off was already asked for; cleared by a charger or a fuller battery.
+    critical_latched: bool,
+    in_app: bool,
     icons: RefCell<HashMap<PathBuf, Option<Image>>>,
     builtin_icons: [Image; 2],
     dirty: bool,
-    /// The app to start now (an index into `apps`).
-    pub launch: Option<usize>,
+    /// The id of the app to start now.
+    pub launch: Option<String>,
     pub power: Option<Power>,
     /// Save the frame just drawn as a screenshot.
     pub shot: bool,
@@ -211,6 +224,9 @@ impl App {
             bt: Bt::None,
             about: About::default(),
             low_warned: false,
+            critical_seen: None,
+            critical_latched: false,
+            in_app: false,
             icons: RefCell::new(HashMap::new()),
             builtin_icons: [builtin(include_bytes!("../assets/icons/settings.png")), builtin(include_bytes!("../assets/icons/terminal.png"))],
             dirty: true,
@@ -303,28 +319,70 @@ impl App {
         self.dirty = true;
     }
 
-    /// The fuel gauge changed (a uevent) or a minute passed: re-read it and warn when low.
+    /// The fuel gauge changed (a uevent), a minute passed or a check fell due: re-read it,
+    /// warn when low, and count down to power off when empty. Empty means two readings
+    /// [`CRITICAL_CONFIRM`] apart, no external power, and a cell voltage that agrees.
     pub fn battery_check(&mut self, now: Instant) {
         let b = self.probe.battery();
         if b != self.battery {
             self.dirty = true;
         }
         self.battery = b;
-        let Some(b) = self.battery.clone() else { return };
-        ui::set_battery(b.pct, b.charging());
-        if b.charging() || b.pct > LOW_PCT {
+        ui::set_battery(self.battery.as_ref().map(|b| b.pct), self.battery.as_ref().is_some_and(|b| b.charging()));
+        let Some(b) = self.battery.clone() else {
+            self.critical_seen = None;
+            return self.cancel_countdown();
+        };
+        let external = b.external_power();
+        if external || b.pct >= LOW_REARM_PCT {
             self.low_warned = false;
-        } else if !self.low_warned && self.light != Light::Off {
+        } else if b.pct <= LOW_PCT && !self.low_warned && self.light != Light::Off && !self.in_app {
             self.low_warned = true;
             self.toast(text::battery_low(b.pct), true, now);
         }
-        let counting = self.stack.iter().any(|s| matches!(s, Screen::Countdown { .. }));
-        if b.pct <= CRITICAL_PCT && !b.charging() && !counting && self.power.is_none() {
-            self.help = false;
-            self.stack.push(Screen::Countdown { until: now + COUNTDOWN });
-            self.set_light(Light::On, now);
-            self.last_activity = now;
+        if external || b.pct >= CRITICAL_REARM_PCT {
+            self.critical_latched = false;
         }
+        let empty = !external && b.pct <= CRITICAL_PCT && b.voltage_mv.is_none_or(|v| v < CRITICAL_MAX_MV);
+        if !empty {
+            self.critical_seen = None;
+            return self.cancel_countdown();
+        }
+        if self.counting() || self.critical_latched || self.power.is_some() || self.stopping() {
+            return;
+        }
+        match self.critical_seen {
+            None => self.critical_seen = Some(now),
+            Some(t) if now >= t + CRITICAL_CONFIRM => {
+                self.critical_seen = None;
+                self.help = false;
+                self.stack.push(Screen::Countdown { until: now + COUNTDOWN });
+                self.set_light(Light::On, now);
+                self.last_activity = now;
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn cancel_countdown(&mut self) {
+        if self.counting() {
+            self.stack.retain(|s| !matches!(s, Screen::Countdown { .. }));
+            self.dirty = true;
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stack.iter().any(|s| matches!(s, Screen::Stopping { .. }))
+    }
+
+    /// When the gauge must be read again to confirm an empty battery, screen on or off.
+    pub fn battery_deadline(&self) -> Option<Instant> {
+        self.critical_seen.map(|t| t + CRITICAL_CONFIRM)
+    }
+
+    /// An app has the screen now: warnings wait until it is back.
+    pub fn app_started(&mut self) {
+        self.in_app = true;
     }
 
     pub fn toast(&mut self, msg: impl Into<String>, error: bool, now: Instant) {
@@ -377,6 +435,10 @@ impl App {
             let frac = Duration::from_nanos((left.as_nanos() % 1_000_000_000) as u64);
             d.push(now + if frac.is_zero() { left.min(Duration::from_secs(1)) } else { frac });
         }
+        if let Some(Screen::Stopping { since, .. }) = self.stack.last() {
+            d.push(*since + STOP_TIMEOUT);
+        }
+        d.extend(self.battery_deadline());
         match self.light {
             Light::On => {
                 if self.settings.screen_off > 0 && !self.counting() {
@@ -393,8 +455,9 @@ impl App {
         d.into_iter().min()
     }
 
-    fn counting(&self) -> bool {
-        matches!(self.stack.last(), Some(Screen::Countdown { .. }))
+    /// The empty-battery countdown is on.
+    pub fn counting(&self) -> bool {
+        self.stack.iter().any(|s| matches!(s, Screen::Countdown { .. }))
     }
 
     /// Whatever fell due by `now`: toasts ending, dimming, the clock, the countdown.
@@ -403,13 +466,21 @@ impl App {
             self.toast = None;
             self.dirty = true;
         }
+        if self.battery_deadline().is_some_and(|t| now >= t) {
+            self.battery_check(now);
+        }
         if let Some(&Screen::Countdown { until }) = self.stack.last() {
             self.dirty = true;
-            if self.battery.as_ref().is_some_and(|b| b.charging()) {
-                self.stack.pop();
-            } else if now >= until {
-                self.request_power(Power::Off);
+            self.battery_check(now);
+            if self.counting() && now >= until {
+                self.critical_latched = true;
+                self.request_power(Power::Off, now);
             }
+        }
+        if let Some(&Screen::Stopping { since, .. }) = self.stack.last()
+            && now >= since + STOP_TIMEOUT
+        {
+            self.power_failed(&text::POWER_NO_ANSWER, now);
         }
         match self.light {
             Light::On if self.settings.screen_off > 0 && !self.counting() && now >= self.last_activity + Duration::from_secs(u64::from(self.settings.screen_off)) => {
@@ -427,32 +498,35 @@ impl App {
         }
     }
 
-    fn request_power(&mut self, p: Power) {
+    fn request_power(&mut self, p: Power, now: Instant) {
         self.save_settings();
         self.help = false;
-        self.stack.push(Screen::Stopping(p));
+        self.stack.push(Screen::Stopping { power: p, since: now });
         self.power = Some(p);
         self.dirty = true;
     }
 
-    /// The power command failed: back to where we were.
+    /// The power command failed or nothing happened: back to where we were, and the screen
+    /// goes off as usual. An empty battery does not count down again until it has charged.
     pub fn power_failed(&mut self, e: &dyn std::fmt::Display, now: Instant) {
-        if matches!(self.stack.last(), Some(Screen::Stopping(_))) {
-            self.stack.pop();
-        }
-        if self.counting() {
-            self.stack.pop();
+        self.stack.retain(|s| !matches!(s, Screen::Stopping { .. } | Screen::Countdown { .. }));
+        if self.stack.is_empty() {
+            self.stack.push(Screen::Home);
         }
         self.toast(text::power_failed(e), true, now);
     }
 
-    /// How a started app ended, for its toast.
-    pub fn app_finished(&mut self, i: usize, outcome: Result<std::process::ExitStatus, std::io::Error>, now: Instant) {
+    /// How the app with `id` ended, for its toast.
+    pub fn app_finished(&mut self, id: &str, outcome: Result<std::process::ExitStatus, std::io::Error>, now: Instant) {
         use std::os::unix::process::ExitStatusExt;
-        let name = self.apps.get(i).map_or(String::new(), |a| a.name.clone());
+        let name = self.apps.iter().find(|a| a.id == id).map_or(id.to_string(), |a| a.name.clone());
+        self.in_app = false;
         self.last_activity = now;
         self.set_light(Light::On, now);
         self.refresh_all(now);
+        if let Some(Screen::Countdown { until }) = self.stack.last_mut() {
+            *until = now + COUNTDOWN;
+        }
         match outcome {
             Err(e) => self.toast(text::could_not_start(&name, &e), true, now),
             Ok(s) => match (s.code(), s.signal()) {
@@ -480,6 +554,7 @@ impl App {
             && let Err(e) = self.settings.save(p)
         {
             eprintln!("pupinui: saving {}: {e}", p.display());
+            self.settings_dirty = true;
         }
     }
 
@@ -487,12 +562,25 @@ impl App {
         std::mem::take(&mut self.dirty)
     }
 
+    /// A key press. While the screen is dim or off it only wakes the screen.
     pub fn key(&mut self, k: Key, now: Instant) {
         self.last_activity = now;
         if self.light != Light::On {
             self.set_light(Light::On, now);
             return;
         }
+        self.handle(k, now);
+    }
+
+    /// A held key repeating: acts like the key but does not keep the screen awake, and does
+    /// nothing while it is dim or off.
+    pub fn key_repeat(&mut self, k: Key, now: Instant) {
+        if self.light == Light::On {
+            self.handle(k, now);
+        }
+    }
+
+    fn handle(&mut self, k: Key, now: Instant) {
         self.dirty = true;
         match k {
             Key::BrightnessUp | Key::BrightnessDown => {
@@ -519,19 +607,19 @@ impl App {
             return;
         }
         if k == Key::Help {
-            self.help = !matches!(self.stack.last(), Some(Screen::Countdown { .. } | Screen::Stopping(_)));
+            self.help = !matches!(self.stack.last(), Some(Screen::Countdown { .. } | Screen::Stopping { .. }));
             return;
         }
         if let Key::Char(d @ '4'..='8') = k {
             let softs = self.softkeys();
             if !softs.is_empty() {
                 if let Some(sk) = ui::soft_for(&softs, d) {
-                    self.dispatch(sk);
+                    self.dispatch(sk, now);
                 }
                 return;
             }
         }
-        self.dispatch(k);
+        self.dispatch(k, now);
     }
 
     fn top(&self) -> Screen {
@@ -558,7 +646,7 @@ impl App {
         }
     }
 
-    fn dispatch(&mut self, k: Key) {
+    fn dispatch(&mut self, k: Key, now: Instant) {
         match self.top() {
             Screen::Home => self.home_key(k),
             Screen::Settings { sel } => {
@@ -570,8 +658,8 @@ impl App {
                     _ => {}
                 }
             }
-            Screen::Page { page, sel } => self.page_key(page, sel, k.letter_arrows()),
-            Screen::Countdown { .. } | Screen::Stopping(_) => {}
+            Screen::Page { page, sel } => self.page_key(page, sel, k.letter_arrows(), now),
+            Screen::Countdown { .. } | Screen::Stopping { .. } => {}
         }
     }
 
@@ -613,7 +701,7 @@ impl App {
                         Target::Terminal => self.stack.push(Screen::Page { page: Page::Coming(text::TERMINAL), sel: 0 }),
                         Target::App(i) => {
                             self.save_settings();
-                            self.launch = Some(i);
+                            self.launch = Some(self.apps[i].id.clone());
                         }
                     }
                 }
@@ -648,7 +736,7 @@ impl App {
         }
     }
 
-    fn page_key(&mut self, page: Page, sel: usize, k: Key) {
+    fn page_key(&mut self, page: Page, sel: usize, k: Key, now: Instant) {
         let rows = match page {
             Page::Display => DISPLAY_OPTS.len(),
             Page::Power => 2,
@@ -680,7 +768,7 @@ impl App {
                 self.settings_dirty = true;
             }
             Page::Power if matches!(k, Key::Enter | Key::Right) => {
-                self.request_power(if sel == 0 { Power::Off } else { Power::Reboot });
+                self.request_power(if sel == 0 { Power::Off } else { Power::Reboot }, now);
             }
             _ => {}
         }
@@ -697,7 +785,7 @@ impl App {
             Screen::Page { page: Page::Display, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::Power, sel } => vec![BACK, danger(if sel == 0 { text::POWER_OFF } else { text::REBOOT }, Key::Enter)],
             Screen::Page { .. } => vec![BACK],
-            Screen::Countdown { .. } | Screen::Stopping(_) => vec![],
+            Screen::Countdown { .. } | Screen::Stopping { .. } => vec![],
         }
     }
 
@@ -729,7 +817,7 @@ impl App {
                 Screen::Settings { sel } => self.draw_settings(c, th, sel),
                 Screen::Page { page, sel } => self.draw_page(c, th, page, sel),
                 Screen::Countdown { until } => self.draw_countdown(c, th, until),
-                Screen::Stopping(p) => {
+                Screen::Stopping { power: p, .. } => {
                     self.bar(c, &[text::POWER]);
                     ui::center_line(c, IN_Y + IN_H / 2 - CELL_H / 2, if p == Power::Off { text::POWERING_OFF } else { text::REBOOTING }, th.text);
                 }
@@ -974,13 +1062,17 @@ fn cycle(i: usize, n: usize, forward: bool) -> usize {
     }
 }
 
-/// Saves `c` as `~/Pictures/pupinui/pupinui-<date>-<time>.png`; returns the file name.
+/// Saves `c` as `~/Pictures/pupinui/pupinui-<date>-<time>[-n].png`; returns the file name.
 pub fn save_screenshot(c: &Canvas) -> std::io::Result<String> {
     let home = std::env::var_os("HOME").ok_or_else(|| std::io::Error::other("no HOME"))?;
     let dir = PathBuf::from(home).join("Pictures/pupinui");
     std::fs::create_dir_all(&dir)?;
     let t = clock::now();
-    let name = format!("pupinui-{}{:02}{:02}-{:02}{:02}{:02}.png", t.year, t.month, t.day, t.hour, t.min, t.sec);
+    let stem = format!("pupinui-{}{:02}{:02}-{:02}{:02}{:02}", t.year, t.month, t.day, t.hour, t.min, t.sec);
+    let name = (1..)
+        .map(|n| if n == 1 { format!("{stem}.png") } else { format!("{stem}-{n}.png") })
+        .find(|n| std::fs::symlink_metadata(dir.join(n)).is_err())
+        .unwrap_or_default();
     pupin_ui::image::save_png(c, &dir.join(&name))?;
     Ok(name)
 }
@@ -1060,7 +1152,7 @@ mod tests {
         let text = screen_text(&t.app);
         assert!(text.contains("A5") && !text.contains("A1"), "{text}");
         t.app.key(Key::Enter, now);
-        assert_eq!(t.app.launch.take().map(|i| t.app.apps[i].name.clone()).as_deref(), Some("A5"));
+        assert_eq!(t.app.launch.take().as_deref(), Some("a5"));
         t.app.key(Key::Left, now);
         assert_eq!(t.app.sel, 2);
     }
@@ -1134,41 +1226,172 @@ mod tests {
         assert_eq!(t.app.top(), Screen::Home, "a key while dimmed only brightens");
     }
 
+    fn set_battery(t: &T, pct: u8, status: &str, mv: Option<u32>) {
+        t.probe.borrow_mut().battery = Some(Battery { pct, status: status.into(), voltage_mv: mv, ..Default::default() });
+    }
+
+    fn low_toast(t: &T) -> bool {
+        t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains('%'))
+    }
+
     #[test]
-    fn low_battery_warns_and_empty_counts_down_to_power_off() {
-        let mut t = setup("battery", &[]);
+    fn the_low_warning_comes_back_only_after_charging_or_above_eighteen() {
+        let mut t = setup("low", &[]);
         let t0 = t.t0;
-        t.probe.borrow_mut().battery = Some(Battery { pct: 14, status: "Discharging".into(), ..Default::default() });
+        set_battery(&t, 14, "Discharging", None);
         t.app.battery_check(t0);
-        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("14%")));
-        t.app.tick(t0 + Duration::from_secs(60));
+        assert!(low_toast(&t));
+        for pct in [16, 14, 17, 15] {
+            t.app.toast = None;
+            set_battery(&t, pct, "Discharging", None);
+            t.app.battery_check(t0);
+            assert!(!low_toast(&t), "{pct}%: no second warning");
+        }
+        set_battery(&t, 19, "Discharging", None);
+        t.app.battery_check(t0);
+        set_battery(&t, 15, "Discharging", None);
+        t.app.battery_check(t0);
+        assert!(low_toast(&t), "above 18% re-arms it");
         t.app.toast = None;
-        t.app.battery_check(t0 + Duration::from_secs(61));
-        assert!(t.app.toast.is_none(), "warned once");
+        set_battery(&t, 15, "Not charging", None);
+        t.app.battery_check(t0);
+        set_battery(&t, 14, "Discharging", None);
+        t.app.battery_check(t0);
+        assert!(low_toast(&t), "external power re-arms it");
+    }
+
+    #[test]
+    fn empty_needs_two_readings_and_a_voltage_that_agrees() {
+        let mut t = setup("empty", &[]);
+        let t0 = t.t0;
         t.app.light = Light::Off;
-        t.probe.borrow_mut().battery = Some(Battery { pct: 3, status: "Discharging".into(), ..Default::default() });
-        let t1 = t0 + Duration::from_secs(100);
+        set_battery(&t, 3, "Discharging", Some(3400));
+        t.app.battery_check(t0);
+        assert!(!t.app.counting(), "one reading is not enough");
+        assert_eq!(t.app.next_deadline(t0), Some(t0 + CRITICAL_CONFIRM), "the second reading is scheduled with the screen off");
+        set_battery(&t, 9, "Discharging", Some(3600));
+        t.app.tick(t0 + CRITICAL_CONFIRM);
+        assert!(!t.app.counting(), "a glitch is forgotten");
+        set_battery(&t, 2, "Discharging", Some(3950));
+        t.app.battery_check(t0 + Duration::from_secs(10));
+        t.app.tick(t0 + Duration::from_secs(20));
+        assert!(!t.app.counting(), "a full cell voltage overrules the gauge");
+        set_battery(&t, 3, "Discharging", Some(3400));
+        let t1 = t0 + Duration::from_secs(30);
         t.app.battery_check(t1);
+        t.app.tick(t1 + CRITICAL_CONFIRM);
+        assert!(t.app.counting());
         assert_eq!(t.app.light, Light::On, "the countdown turns the screen on");
         assert!(screen_text(&t.app).contains("Power off in"));
-        t.app.key(Key::Esc, t1);
-        t.app.tick(t1 + Duration::from_secs(9));
+        let t2 = t1 + CRITICAL_CONFIRM;
+        t.app.key(Key::Esc, t2);
+        t.app.tick(t2 + Duration::from_secs(9));
         assert_eq!(t.app.power, None);
-        t.app.tick(t1 + COUNTDOWN);
+        t.app.tick(t2 + COUNTDOWN);
         assert_eq!(t.app.power, Some(Power::Off));
     }
 
     #[test]
-    fn plugging_in_cancels_the_countdown() {
+    fn the_countdown_stops_when_the_gauge_recovers_or_a_charger_appears() {
         let mut t = setup("charge", &[]);
-        t.probe.borrow_mut().battery = Some(Battery { pct: 2, status: "Discharging".into(), ..Default::default() });
-        t.app.battery_check(t.t0);
+        let t0 = t.t0;
+        set_battery(&t, 2, "Discharging", None);
+        t.app.battery_check(t0);
+        t.app.tick(t0 + CRITICAL_CONFIRM);
         assert!(t.app.counting());
-        t.probe.borrow_mut().battery = Some(Battery { pct: 2, status: "Charging".into(), ..Default::default() });
-        t.app.battery_check(t.t0);
-        t.app.tick(t.t0 + Duration::from_secs(1));
-        assert!(!t.app.counting());
+        t.probe.borrow_mut().battery.as_mut().unwrap().supply_online = true;
+        t.app.tick(t0 + CRITICAL_CONFIRM + Duration::from_secs(1));
+        assert!(!t.app.counting(), "re-read every second: USB online cancels");
+        t.probe.borrow_mut().battery.as_mut().unwrap().supply_online = false;
+        t.app.battery_check(t0 + Duration::from_secs(20));
+        t.app.tick(t0 + Duration::from_secs(25));
+        assert!(t.app.counting());
+        set_battery(&t, 5, "Discharging", None);
+        t.app.tick(t0 + Duration::from_secs(25) + COUNTDOWN);
+        assert!(!t.app.counting(), "read again right before powering off");
         assert_eq!(t.app.power, None);
+    }
+
+    #[test]
+    fn a_failed_power_off_does_not_loop_or_keep_the_screen_on() {
+        let mut t = setup("failed", &[]);
+        let t0 = t.t0;
+        set_battery(&t, 3, "Discharging", None);
+        t.app.battery_check(t0);
+        t.app.tick(t0 + CRITICAL_CONFIRM);
+        let t1 = t0 + CRITICAL_CONFIRM + COUNTDOWN;
+        t.app.tick(t1);
+        assert_eq!(t.app.power.take(), Some(Power::Off));
+        t.app.power_failed(&"denied", t1);
+        assert_eq!(t.app.top(), Screen::Home);
+        for s in [60, 120, 180] {
+            t.app.battery_check(t1 + Duration::from_secs(s));
+            t.app.tick(t1 + Duration::from_secs(s));
+        }
+        assert!(!t.app.counting(), "no second countdown while still empty");
+        assert_eq!(t.app.light, Light::Off, "the screen goes off as usual");
+        set_battery(&t, 7, "Discharging", None);
+        t.app.battery_check(t1 + Duration::from_secs(200));
+        set_battery(&t, 3, "Discharging", None);
+        t.app.battery_check(t1 + Duration::from_secs(300));
+        t.app.tick(t1 + Duration::from_secs(305));
+        assert!(t.app.counting(), "a fuller reading re-arms it");
+    }
+
+    #[test]
+    fn a_power_off_that_never_happens_returns_home() {
+        let mut t = setup("stuck", &[]);
+        let t0 = t.t0;
+        t.app.key(Key::Esc, t0);
+        t.app.key(Key::Enter, t0);
+        assert_eq!(t.app.power.take(), Some(Power::Off));
+        assert_eq!(t.app.next_deadline(t0).map(|d| d <= t0 + STOP_TIMEOUT), Some(true));
+        t.app.tick(t0 + STOP_TIMEOUT);
+        assert!(!t.app.stopping());
+        assert!(t.app.toast.as_ref().is_some_and(|(m, _, _)| m.contains(text::POWER_NO_ANSWER)));
+    }
+
+    #[test]
+    fn held_key_repeats_do_not_keep_the_screen_awake() {
+        let mut t = setup("repeat", &["A", "B", "C", "D", "E"]);
+        let t0 = t.t0;
+        t.app.settings.screen_off = 30;
+        t.app.key(Key::Right, t0);
+        t.app.key_repeat(Key::Right, t0 + Duration::from_secs(29));
+        assert_eq!(t.app.sel, 2);
+        t.app.tick(t0 + Duration::from_secs(30));
+        assert_eq!(t.app.light, Light::Dim);
+        t.app.key_repeat(Key::Right, t0 + Duration::from_secs(31));
+        assert_eq!((t.app.light, t.app.sel), (Light::Dim, 2), "a repeat neither wakes nor moves");
+    }
+
+    #[test]
+    fn the_app_to_launch_is_found_by_id_after_a_rescan() {
+        let mut t = setup("relaunch", &["Bravo", "Charlie"]);
+        t.app.key(Key::Right, t.t0);
+        t.app.key(Key::Right, t.t0);
+        t.app.key(Key::Enter, t.t0);
+        let early = t.root.join("apps/alpha.desktop");
+        std::fs::write(&early, "[Desktop Entry]\nName=Alpha\nExec=true\n").unwrap();
+        std::fs::File::options().write(true).open(&early).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(10)).unwrap();
+        t.app.on_change(Change::Apps, t.t0);
+        assert_eq!(t.app.apps[0].name, "Alpha", "the new app sorts first");
+        let id = t.app.launch.take().unwrap();
+        assert_eq!(t.app.apps.iter().find(|a| a.id == id).map(|a| a.name.as_str()), Some("Bravo"));
+    }
+
+    #[test]
+    fn a_failed_settings_save_is_retried() {
+        let mut t = setup("dirty", &[]);
+        std::fs::write(t.root.join("blocker"), "").unwrap();
+        t.app.settings_path = Some(t.root.join("blocker/settings.txt"));
+        t.app.key(Key::BrightnessUp, t.t0);
+        t.app.save_settings();
+        assert!(t.app.settings_dirty, "still to be saved");
+        t.app.settings_path = Some(t.root.join("settings.txt"));
+        t.app.save_settings();
+        assert!(!t.app.settings_dirty);
+        assert!(std::fs::read_to_string(t.root.join("settings.txt")).unwrap().contains("brightness: 70"));
     }
 
     #[test]
