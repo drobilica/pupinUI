@@ -90,14 +90,15 @@ fn drain(fd: RawFd) {
     while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
 }
 
-/// Kernel uevents; the fuel gauge sends one when its reading changes, screen on or off.
+/// Kernel uevents (the fuel gauge sends one when its reading changes) and udev's, which come
+/// once a new input node has its group.
 fn uevent_socket() -> io::Result<OwnedFd> {
     // SAFETY: a netlink socket bound to the kernel's uevent group.
     unsafe {
         let fd = check(libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, libc::NETLINK_KOBJECT_UEVENT))?;
         let mut addr: libc::sockaddr_nl = std::mem::zeroed();
         addr.nl_family = libc::AF_NETLINK as u16;
-        addr.nl_groups = 1;
+        addr.nl_groups = 1 | 2;
         if libc::bind(fd.as_raw_fd(), (&raw const addr).cast(), size_of::<libc::sockaddr_nl>() as u32) != 0 {
             return Err(io::Error::last_os_error());
         }

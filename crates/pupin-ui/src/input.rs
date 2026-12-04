@@ -100,10 +100,17 @@ impl Keyboard {
         }
         let mut kb = Keyboard::new()?;
         kb.grabbed = true;
+        let mut first = None;
         for p in paths {
-            kb.add(p)?;
+            if let Err(e) = kb.add(p.clone()) {
+                eprintln!("pupinui: keyboard {}: {e}", p.display());
+                first.get_or_insert(e);
+            }
         }
-        Ok(kb)
+        match first {
+            Some(e) if kb.devs.is_empty() => Err(e),
+            _ => Ok(kb),
+        }
     }
 
     fn new() -> io::Result<Keyboard> {
@@ -131,10 +138,14 @@ impl Keyboard {
 
     /// Picks up keyboards connected since the last call and drops the ones gone.
     pub fn rescan(&mut self) {
+        let before = self.devs.len();
         self.devs.retain(|d| match (fs::metadata(&d.path), d.file.metadata()) {
             (Ok(a), Ok(b)) => a.ino() == b.ino(),
             _ => false,
         });
+        if self.devs.len() < before {
+            self.forget();
+        }
         for p in find() {
             if !self.devs.iter().any(|d| d.path == p)
                 && let Err(e) = self.add(p.clone())
@@ -176,6 +187,10 @@ impl Keyboard {
             while matches!(d.file.read(&mut chunk), Ok(n) if n > 0) {}
             d.buf.clear();
         }
+        self.forget();
+    }
+
+    fn forget(&mut self) {
         self.held = None;
         self.repeat_at = None;
         self.tab = None;
@@ -199,6 +214,7 @@ impl Keyboard {
     pub fn read(&mut self, now: Instant) -> Vec<Press> {
         let mut chunk = [0u8; EVENT_SIZE * 16];
         let mut events = Vec::new();
+        let before = self.devs.len();
         self.devs.retain_mut(|d| {
             loop {
                 match d.file.read(&mut chunk) {
@@ -211,6 +227,9 @@ impl Keyboard {
             events.extend(d.buf.drain(..whole));
             true
         });
+        if self.devs.len() < before {
+            self.forget();
+        }
         let mut keys = Vec::new();
         for ev in events.as_chunks::<EVENT_SIZE>().0 {
             let kind = u16::from_le_bytes([ev[16], ev[17]]);

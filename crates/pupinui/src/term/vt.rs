@@ -344,7 +344,7 @@ impl Vt {
                 self.x = 0;
             }
             b'F' => {
-                self.y = self.y.saturating_sub(n);
+                self.y = if self.y >= self.top { self.y.saturating_sub(n).max(self.top) } else { self.y.saturating_sub(n) };
                 self.x = 0;
             }
             b'G' | b'`' => self.x = (n - 1).min(self.cols - 1),
@@ -389,7 +389,7 @@ impl Vt {
             b'n' => match self.p(0, 0) {
                 5 => self.reply.extend_from_slice(b"\x1b[0n"),
                 6 => {
-                    let row = if self.origin { self.y - self.top } else { self.y };
+                    let row = if self.origin { self.y.saturating_sub(self.top) } else { self.y };
                     self.reply.extend_from_slice(format!("\x1b[{};{}R", row + 1, self.x + 1).as_bytes());
                 }
                 _ => {}

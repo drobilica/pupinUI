@@ -3482,9 +3482,11 @@ mod tests {
         t.app.key(Key::Esc, now + s * 3);
         t.app.key(Key::Esc, now + s * 3 + DOUBLE_ESC / 2);
         assert_eq!(t.app.top(), Screen::Home, "a quick double Esc goes Home");
+        assert!(!t.app.term.running(), "and closes the shell");
         t.app.key(Key::Enter, now + s * 4);
         assert_eq!(t.app.top(), Screen::Terminal);
-        t.app.key(Key::Enter, now + s * 4);
+        term_wait(&mut t, |a| screen_text(a).contains("ready"));
+        assert!(!screen_text(&t.app).contains("got f5"), "a fresh screen");
         for k in [Key::Char('q'), Key::Enter] {
             t.app.key(k, now);
         }

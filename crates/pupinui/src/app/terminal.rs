@@ -69,6 +69,7 @@ impl App {
             Key::Help => self.help = true,
             Key::Esc if self.last_esc.is_some_and(|t| now.duration_since(t) <= DOUBLE_ESC) => {
                 self.last_esc = None;
+                self.term.stop();
                 self.pop();
             }
             k => {
@@ -81,11 +82,11 @@ impl App {
     pub(super) fn draw_terminal(&self, c: &mut Canvas, th: &Theme) {
         if self.help {
             let mut keys = vec![
-                ("ESC ESC", text::HELP_TERM_HOME),
+                ("ESC ESC", text::HELP_TERM_CLOSE),
+                ("ENT here", text::HELP_TERM_HOME),
                 ("Sh+↑↓", text::HELP_TERM_SCROLL),
                 ("Tab", text::HELP_TERM_TAB),
                 ("Ctrl Alt", text::HELP_TERM_CTRL),
-                ("exit", text::HELP_TERM_EXIT),
             ];
             keys.extend(self.help_keys().into_iter().filter(|(k, _)| k.starts_with("Fn+")));
             ui::help_screen(c, th, &keys);

@@ -50,6 +50,10 @@ impl Term {
         Term { vt: Vt::new(COLS, ROWS), pty: None, back: 0, command }
     }
 
+    pub fn stop(&mut self) {
+        self.pty = None;
+    }
+
     pub fn running(&self) -> bool {
         self.pty.is_some()
     }
@@ -93,7 +97,7 @@ impl Term {
                     let before = self.vt.scrollback.len();
                     self.vt.feed(&buf[..n]);
                     if self.back > 0 {
-                        self.back = (self.back + self.vt.scrollback.len() - before).min(self.vt.scrollback.len());
+                        self.back = (self.back + self.vt.scrollback.len()).saturating_sub(before).min(self.vt.scrollback.len());
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -227,7 +231,7 @@ fn login_shell() -> Command {
     let mut c = Command::new(&shell);
     c.arg0(format!("-{name}"));
     c.current_dir(&home).env("HOME", &home).env("SHELL", &shell).env("TERM", TERM).env("COLUMNS", COLS.to_string()).env("LINES", ROWS.to_string());
-    c.env("PROMPT_COMMAND", r#"PS1='\W\$ '"#);
+    c.env("PROMPT_COMMAND", r#"PS1='\W\[\e[31m\]\$\[\e[0m\] '"#);
     if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
         c.env("LANG", "C.UTF-8");
     }
