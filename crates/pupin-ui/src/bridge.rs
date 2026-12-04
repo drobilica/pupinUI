@@ -3,8 +3,9 @@
 //! Protocol, one line per request: the client says `<magic> 1 <token>` and gets `ok 320 170`;
 //! then `key <name>` presses a key, `text` answers a `T` message (u32 length + UTF-8) and
 //! `shot` an `F` message (u16 first row, u16 rows, RGB565 little-endian). `text` and `shot`
-//! wait until the keys sent before them have been handled and the screen published again. Threads block on their
-//! sockets: nothing runs while nobody is connected.
+//! wait until the keys sent before them have been handled and the screen published again.
+//! Threads block on their sockets: nothing runs while nobody is connected. At most
+//! [`MAX_CONNECTIONS`] at once; the hello must arrive within [`HELLO_TIMEOUT`].
 
 use crate::gfx::{Canvas, H, W};
 use crate::key::Key;
@@ -16,19 +17,23 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-const HELLO_MAX: u64 = 256;
+const LINE_MAX: u64 = 128;
 const SETTLE: Duration = Duration::from_secs(2);
+pub const MAX_CONNECTIONS: usize = 2;
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The bridge token in `dir`, made (16 random bytes, mode 600) on first use.
+/// The bridge token in `dir`, made (16 random bytes) on first use; mode 600 every time.
 pub fn token(dir: &Path) -> io::Result<String> {
+    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("bridge-token");
     if let Ok(t) = std::fs::read_to_string(&path)
         && t.trim().len() >= 16
     {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         return Ok(t.trim().to_string());
     }
     let mut bytes = [0u8; 16];
@@ -55,6 +60,7 @@ struct Shared {
     drawn: Condvar,
     sent: AtomicU64,
     clients: AtomicUsize,
+    conns: AtomicUsize,
     stop: AtomicBool,
     keys: Mutex<Sender<Key>>,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -81,6 +87,7 @@ impl Server {
             drawn: Condvar::new(),
             sent: AtomicU64::new(0),
             clients: AtomicUsize::new(0),
+            conns: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             keys: Mutex::new(tx),
             wake: Box::new(wake),
@@ -91,11 +98,21 @@ impl Server {
                 if sh.stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Ok(conn) = conn {
+                let Ok(conn) = conn else { continue };
+                if sh.conns.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                    sh.conns.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                let sh = sh.clone();
+                let spawned = std::thread::Builder::new().name("bridge-peer".into()).spawn({
                     let sh = sh.clone();
-                    let _ = std::thread::Builder::new().name("bridge-peer".into()).spawn(move || {
+                    move || {
                         let _ = serve(conn, &sh);
-                    });
+                        sh.conns.fetch_sub(1, Ordering::AcqRel);
+                    }
+                });
+                if spawned.is_err() {
+                    sh.conns.fetch_sub(1, Ordering::AcqRel);
                 }
             }
         })?;
@@ -171,24 +188,42 @@ fn frame(px: &[u16]) -> Vec<u8> {
     m
 }
 
+/// Equal bytes, in time that depends only on the lengths.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// One line of at most [`LINE_MAX`] bytes; a longer one is an error.
+fn read_line(reader: &mut impl BufRead, line: &mut String) -> io::Result<usize> {
+    line.clear();
+    let n = reader.take(LINE_MAX).read_line(line)?;
+    if n as u64 == LINE_MAX && !line.ends_with('\n') {
+        return Err(io::Error::other("line too long"));
+    }
+    Ok(n)
+}
+
 fn serve(conn: TcpStream, sh: &Shared) -> io::Result<()> {
+    conn.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let mut out = conn.try_clone()?;
     let _ = out.set_nodelay(true);
     let mut reader = BufReader::new(conn);
     let mut hello = String::new();
-    (&mut reader).take(HELLO_MAX).read_line(&mut hello)?;
+    read_line(&mut reader, &mut hello)?;
     let mut words = hello.split_whitespace();
-    if words.next() != Some(sh.magic.as_str()) || words.next() != Some("1") || words.next() != Some(sh.token.as_str()) {
+    let (magic, version, token) = (words.next(), words.next(), words.next().unwrap_or(""));
+    let token_ok = same(token.as_bytes(), sh.token.as_bytes());
+    if magic != Some(sh.magic.as_str()) || version != Some("1") || !token_ok {
         return Ok(());
     }
+    reader.get_ref().set_read_timeout(None)?;
     sh.clients.fetch_add(1, Ordering::Relaxed);
     let _connected = Connected(sh);
     (sh.wake)();
     out.write_all(format!("ok {W} {H}\n").as_bytes())?;
     let mut line = String::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 || sh.stop.load(Ordering::Relaxed) {
+        if read_line(&mut reader, &mut line)? == 0 || sh.stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         match line.trim() {
@@ -308,11 +343,34 @@ mod tests {
     }
 
     #[test]
+    fn extra_connections_and_long_lines_are_dropped() {
+        let server = Server::start("127.0.0.1:0", "test", "0123456789abcdef".into(), || {}).unwrap();
+        let addr = server.addr();
+        let idle: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut third = TcpStream::connect(addr).unwrap();
+        third.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let _ = third.write_all(b"test 1 0123456789abcdef\n");
+        let mut buf = [0u8; 8];
+        assert!(matches!(third.read(&mut buf), Ok(0) | Err(_)), "a third connection is closed");
+        drop(idle);
+        std::thread::sleep(Duration::from_millis(50));
+        let mut long = TcpStream::connect(addr).unwrap();
+        long.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let _ = long.write_all(&[b'x'; 300]);
+        assert!(matches!(long.read(&mut buf), Ok(0) | Err(_)));
+        assert!(same(b"abc", b"abc") && !same(b"abc", b"abd") && !same(b"abc", b"ab"));
+    }
+
+    #[test]
     fn the_token_is_made_once_and_kept() {
         let dir = std::env::temp_dir().join(format!("pupin-ui-token-{}", std::process::id()));
+        use std::os::unix::fs::PermissionsExt;
         let t = token(&dir).unwrap();
         assert_eq!(t.len(), 32);
+        std::fs::set_permissions(dir.join("bridge-token"), std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(token(&dir).unwrap(), t);
+        assert_eq!(std::fs::metadata(dir.join("bridge-token")).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
