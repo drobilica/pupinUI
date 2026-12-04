@@ -73,7 +73,7 @@ impl App {
                 self.pop();
             }
             k => {
-                self.last_esc = (k == Key::Esc).then_some(now);
+                self.last_esc = (k == Key::Esc && self.term.idle()).then_some(now);
                 self.term.key(k);
             }
         }
