@@ -116,11 +116,18 @@ pub fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix(':').map(str::trim))
 }
 
-/// The code to type on a keyboard while pairing, from the agent's output.
+/// The latest code the agent shows while pairing: one to type on a keyboard, or one to compare.
 pub fn passkey(text: &str) -> Option<String> {
-    let at = text.rfind("Passkey: ").map(|i| i + 9).or_else(|| text.rfind("PIN code: ").map(|i| i + 10))?;
-    let code: String = text[at..].chars().take_while(char::is_ascii_alphanumeric).collect();
-    (!code.is_empty()).then_some(code)
+    ["Passkey: ", "passkey ", "PIN code: "]
+        .iter()
+        .flat_map(|p| text.match_indices(p).map(move |(i, _)| (i, i + p.len())))
+        .filter(|&(i, _)| !text[..i].ends_with("Enter "))
+        .filter_map(|(i, at)| {
+            let code: String = text[at..].chars().take_while(char::is_ascii_alphanumeric).collect();
+            (!code.is_empty()).then_some((i, code))
+        })
+        .max_by_key(|(i, _)| *i)
+        .map(|(_, code)| code)
 }
 
 /// bluetoothctl often prints a failure and still exits 0.
@@ -176,20 +183,24 @@ impl Backend for Bluetoothctl {
         if self.run(&["info", mac]).is_err() {
             let _ = self.0.run(&["--timeout", "5", "scan", "on"], LONG_WAIT);
         }
-        let (mut shown, mut answered) = (None, 0);
+        let (mut shown, mut answered, mut typed_here) = (None, [0; 3], false);
         let mut answer = |out: &str| {
             let code = passkey(out);
             if code.is_some() && code != shown {
                 shown = code.clone();
                 post(code.unwrap_or_default());
             }
-            let asked = out.matches("(yes/no)").count();
-            (asked > answered).then(|| {
-                answered = asked;
-                "yes\n".to_string()
-            })
+            let asked = ["(yes/no)", "Enter PIN code", "Enter passkey"].map(|p| out.matches(p).count());
+            let i = (0..3).find(|&i| asked[i] > answered[i])?;
+            answered[i] = asked[i];
+            typed_here |= i == 2;
+            Some(["yes\n", "0000\n", "000000\n"][i].to_string())
         };
-        checked(self.0.talk(&["--timeout", PAIR_SECS, "pair", mac], LONG_WAIT, &mut answer))?;
+        let paired = checked(self.0.talk(&["--timeout", PAIR_SECS, "pair", mac], LONG_WAIT, &mut answer));
+        if paired.is_err() && typed_here {
+            return Err(io::Error::other(crate::text::BT_CODE_HERE));
+        }
+        paired?;
         self.run(&["trust", mac])?;
         self.connect(mac)
     }
@@ -219,6 +230,10 @@ mod tests {
         assert_eq!(passkey("Attempting to pair\n[agent] Passkey: 048213\n"), Some("048213".into()));
         assert_eq!(passkey("[agent] PIN code: 1234\n"), Some("1234".into()));
         assert_eq!(passkey("Pairing successful\n"), None);
+        assert_eq!(passkey("[agent] Confirm passkey 123456 (yes/no): "), Some("123456".into()));
+        assert_eq!(passkey("[agent] Passkey: 111111\n[agent] Confirm passkey 222222 (yes/no): "), Some("222222".into()));
+        assert_eq!(passkey("[agent] Enter PIN code: 0000\n"), None);
+        assert_eq!(passkey("[agent] Enter passkey (number in 0-999999): "), None);
         assert!(checked(Ok("Attempting to connect\nFailed to connect: org.bluez.Error.Failed\n".into())).is_err());
         assert!(checked(Ok("Device AA:BB:CC:DD:EE:FF not available\n".into())).is_err());
         assert!(checked(Ok("Changing power on succeeded\n".into())).is_ok());
@@ -237,6 +252,12 @@ mod tests {
         let codes = std::sync::Mutex::new(Vec::new());
         bt.pair(&kb.mac, &|c| codes.lock().unwrap().push(c)).unwrap();
         assert_eq!(*codes.lock().unwrap(), ["482913"]);
+        let speaker = found.iter().find(|d| d.name == "Kitchen Speaker").unwrap();
+        bt.pair(&speaker.mac, &|c| codes.lock().unwrap().push(c)).unwrap();
+        assert_eq!(codes.lock().unwrap().last().map(String::as_str), Some("731904"), "shown, then confirmed");
+        let remote = found.iter().find(|d| d.name == "TV Remote").unwrap();
+        let e = bt.pair(&remote.mac, &|_| {}).unwrap_err();
+        assert_eq!(e.to_string(), crate::text::BT_CODE_HERE);
         let s = bt.read().unwrap();
         assert!(s.devices.iter().any(|d| d.mac == kb.mac && d.connected));
         bt.disconnect(&kb.mac).unwrap();

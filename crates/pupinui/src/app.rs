@@ -3083,7 +3083,7 @@ mod tests {
                 }
             }
         }
-        assert!(shown.contains("Type 482913 on it"), "{shown}");
+        assert!(shown.contains("Code 482913: on a keyboard"), "{shown}");
         settle(&mut t, now);
         assert!(t.app.blue_passkey.is_none());
         let text = screen_text(&t.app);

@@ -7,7 +7,7 @@ mkdir -p "$d"
 [ -e "$d/paired" ] || echo "F4:93:9F:5D:E0:45|Earbuds Pro|yes" > "$d/paired"
 power=$(cat "$d/power")
 nearby() {
-    printf '%s\n' "F4:93:9F:5D:E0:45|Earbuds Pro" "C8:2A:DD:10:77:3E|Travel Keyboard" "38:18:4C:0A:9B:21|Kitchen Speaker" "5A:11:02:B3:C4:D5|5A-11-02-B3-C4-D5"
+    printf '%s\n' "F4:93:9F:5D:E0:45|Earbuds Pro" "C8:2A:DD:10:77:3E|Travel Keyboard" "38:18:4C:0A:9B:21|Kitchen Speaker" "6C:5A:B0:01:02:03|TV Remote" "5A:11:02:B3:C4:D5|5A-11-02-B3-C4-D5"
 }
 name() { nearby | grep "^$1|" | cut -d'|' -f2; }
 [ "$1" = --timeout ] && shift 2
@@ -41,7 +41,21 @@ case "$1 $2" in
     n=$(name "$2")
     [ -n "$n" ] || { echo "Device $2 not available"; exit 1; }
     echo "Attempting to pair with $2"
-    case $n in *Keyboard*) echo "[agent] Passkey: 482913"; sleep 2 ;; *) sleep 1 ;; esac
+    case $n in
+    *Keyboard*) echo "[agent] Passkey: 482913"; sleep 2 ;;
+    *Speaker*)
+        printf '[agent] Confirm passkey 731904 (yes/no): '
+        read -r a
+        [ "$a" = yes ] || { echo "Failed to pair: org.bluez.Error.AuthenticationRejected"; exit 1; }
+        ;;
+    *Remote*)
+        printf '[agent] Enter passkey (number in 0-999999): '
+        read -r a
+        echo "Failed to pair: org.bluez.Error.AuthenticationFailed"
+        exit 1
+        ;;
+    *) sleep 1 ;;
+    esac
     echo "$2|$n|no" >> "$d/paired"
     echo "Pairing successful"
     ;;
