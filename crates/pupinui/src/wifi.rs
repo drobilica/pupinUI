@@ -233,7 +233,7 @@ impl Backend for Nmcli {
         match (&net.saved, password) {
             (Some(uuid), None) => self.change(&["-w", CONNECT_WAIT, "connection", "up", "uuid", uuid, "ifname", &dev], CONNECT_LIMIT),
             (_, None) => self.change(&["-w", CONNECT_WAIT, "device", "wifi", "connect", &net.ssid, "ifname", &dev], CONNECT_LIMIT),
-            (_, Some(pw)) => self.0.feed(&["--ask", "-w", CONNECT_WAIT, "device", "wifi", "connect", &net.ssid, "ifname", &dev], CONNECT_LIMIT, &format!("{pw}\n")).map(drop),
+            (_, Some(pw)) => self.0.feed(&["--ask", "-w", CONNECT_WAIT, "device", "wifi", "connect", &net.ssid, "ifname", &dev], CONNECT_LIMIT, format!("{pw}\n").as_bytes()).map(drop),
         }
     }
     fn forget(&self, uuid: &str) -> io::Result<()> {
