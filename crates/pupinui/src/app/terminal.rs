@@ -67,7 +67,7 @@ impl App {
         }
         match k {
             Key::Help => self.help = true,
-            Key::Esc if self.last_esc.is_some_and(|t| now.duration_since(t) <= DOUBLE_ESC) => {
+            Key::Esc if self.term.idle() && self.last_esc.is_some_and(|t| now.duration_since(t) <= DOUBLE_ESC) => {
                 self.last_esc = None;
                 self.term.stop();
                 self.pop();

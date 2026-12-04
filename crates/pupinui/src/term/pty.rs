@@ -67,6 +67,13 @@ impl Pty {
         }
     }
 
+    /// Whether the shell itself is in the foreground, not a program it started.
+    pub fn idle(&self) -> bool {
+        // SAFETY: querying our own open master descriptor.
+        let fg = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        fg == self.child.id() as i32
+    }
+
     pub fn try_wait(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }

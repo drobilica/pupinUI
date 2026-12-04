@@ -90,7 +90,7 @@ bar, with `TERM=linux`. Every key goes to the shell, numbers, Esc and F X Z C in
 Tab is a short press; Ctrl and Alt combinations work. Shift+↑ ↓ scroll back through the
 last 500 lines; any other key returns to the bottom.
 
-**Esc twice** within 0.4 s closes the shell and goes back to Home; the next open starts a
+**Esc twice** within 0.4 s at the prompt closes the shell and goes back to Home (while a program runs, Esc goes to it); the next open starts a
 clean one. **Enter** on the Fn+H key list goes Home and keeps the shell running. `exit` ends it.
 
 The emulator covers what the Linux console's terminfo uses: cursor movement, erase, scroll

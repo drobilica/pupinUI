@@ -50,6 +50,10 @@ impl Term {
         Term { vt: Vt::new(COLS, ROWS), pty: None, back: 0, command }
     }
 
+    pub fn idle(&self) -> bool {
+        self.pty.as_ref().is_none_or(|p| p.idle())
+    }
+
     pub fn stop(&mut self) {
         self.pty = None;
     }
