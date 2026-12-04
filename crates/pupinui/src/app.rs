@@ -53,6 +53,8 @@ const FORGET_KEY: Key = Key::Char('\u{14}');
 const PROMPT_CHOICES: usize = 3;
 const PROMPT_DENY: usize = 2;
 const ICON: usize = 64;
+const UNLOCK_TAPS: u8 = 3;
+const UNLOCK_TAPS_WITHIN: Duration = Duration::from_millis(1500);
 const POWER_ROWS: [&str; 3] = [text::LOCK, text::POWER_OFF, text::REBOOT];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +195,7 @@ pub struct App {
     sel: usize,
     stack: Vec<Screen>,
     help: bool,
+    taps: Option<(Key, u8, Instant)>,
     prefix: String,
     moving: Option<Vec<String>>,
     lines: HashMap<String, String>,
@@ -289,6 +292,7 @@ impl App {
             sel: 0,
             stack: vec![Screen::Home],
             help: false,
+            taps: None,
             prefix: String::new(),
             moving: None,
             lines: HashMap::new(),
@@ -1177,7 +1181,7 @@ impl App {
     /// A held key repeating: acts like the key but does not keep the screen awake, and does
     /// nothing while it is dim or off.
     pub fn key_repeat(&mut self, k: Key, now: Instant) {
-        if self.light == Light::On {
+        if self.light == Light::On && self.top() != Screen::Locked {
             self.handle(k, now);
         }
     }
@@ -1215,6 +1219,7 @@ impl App {
             _ => {}
         }
         if self.top() == Screen::Locked {
+            self.tap_to_unlock(k, now);
             return;
         }
         if self.prompt().is_some() {
@@ -2014,7 +2019,22 @@ impl App {
         ui::center_line(c, 146, text::UNLOCK_HINT, th.dim);
     }
 
+    fn tap_to_unlock(&mut self, k: Key, now: Instant) {
+        let n = match self.taps {
+            Some((key, n, since)) if key == k && now.duration_since(since) <= UNLOCK_TAPS_WITHIN => n + 1,
+            _ => 1,
+        };
+        if n >= UNLOCK_TAPS {
+            self.taps = None;
+            self.pop();
+        } else {
+            let since = if n == 1 { now } else { self.taps.map_or(now, |t| t.2) };
+            self.taps = Some((k, n, since));
+        }
+    }
+
     fn lock(&mut self) {
+        self.taps = None;
         self.help = false;
         self.stack.push(Screen::Locked);
     }
@@ -2390,8 +2410,11 @@ mod tests {
         t.app.key(Key::Enter, t0);
         assert_eq!(t.app.top(), Screen::Locked, "Lock is first in the power menu");
         assert!(screen_text(&t.app).contains(text::UNLOCK_HINT));
-        for k in [Key::Enter, Key::Esc, Key::Char('r'), Key::Down, Key::Help] {
+        for k in [Key::Enter, Key::Esc, Key::Char('r'), Key::Down, Key::Help, Key::Enter, Key::Enter] {
             t.app.key(k, t0);
+        }
+        for _ in 0..5 {
+            t.app.key_repeat(Key::Enter, t0);
         }
         assert_eq!(t.app.top(), Screen::Locked);
         t.app.key(Key::Lock, t0);
@@ -2401,6 +2424,22 @@ mod tests {
         assert_eq!(t.app.top(), Screen::Locked, "holding Tab locks from anywhere");
         t.app.key(Key::Lock, t0);
         assert!(matches!(t.app.top(), Screen::Settings { .. }), "and unlocks back to where it was");
+    }
+
+    #[test]
+    fn three_quick_presses_of_one_key_unlock() {
+        let mut t = setup("taps", &[]);
+        let t0 = t.t0;
+        t.app.key(Key::Lock, t0);
+        t.app.key(Key::Char('a'), t0);
+        t.app.key(Key::Char('a'), t0 + Duration::from_millis(400));
+        t.app.key(Key::Char('a'), t0 + UNLOCK_TAPS_WITHIN + Duration::from_millis(1));
+        assert_eq!(t.app.top(), Screen::Locked, "too slow");
+        let t1 = t0 + Duration::from_secs(5);
+        for i in 0..3 {
+            t.app.key(Key::Enter, t1 + Duration::from_millis(300 * i));
+        }
+        assert_eq!(t.app.top(), Screen::Home);
     }
 
     #[test]

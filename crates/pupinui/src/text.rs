@@ -46,7 +46,7 @@ pub const NOTE_SCREEN_OFF: &str = "Dims first, off 10 s later.";
 pub const POWER_OFF: &str = "Power off";
 pub const REBOOT: &str = "Reboot";
 pub const LOCK: &str = "Lock";
-pub const UNLOCK_HINT: &str = "Hold TAB to unlock";
+pub const UNLOCK_HINT: &str = "Press a key 3 times or hold TAB";
 pub const POWERING_OFF: &str = "Powering off…";
 pub const REBOOTING: &str = "Rebooting…";
 
