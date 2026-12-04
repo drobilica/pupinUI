@@ -1,5 +1,6 @@
 //! The simulator: the same App in a desktop window, with sample apps and made-up hardware.
 
+use crate::adb;
 use crate::app::{self, App, Config, FakeProbe, Light};
 use crate::registry::{self, Source};
 use crate::settings::{self, Settings};
@@ -25,7 +26,11 @@ pub fn run() -> Result<(), String> {
     dirs.create().map_err(|e| e.to_string())?;
     let probe = Rc::new(RefCell::new(FakeProbe::default()));
     let now = Instant::now();
-    let mut app = App::new(Config { settings, settings_path: Some(settings_path), sources, dirs: Some(dirs.clone()), probe: Box::new(probe) }, now);
+    let helper = adb::Helper::find().unwrap_or_else(|| adb::Helper::at(samples_dir().with_file_name("fake-adb")));
+    let socket = std::env::var_os("PUPINUI_ADB_SOCKET").map_or_else(|| status::runtime_dir().join("adbd"), Into::into);
+    let mut link = adb::Link::new(socket);
+    let config = Config { settings, settings_path: Some(settings_path), sources, dirs: Some(dirs.clone()), probe: Box::new(probe), adb: Some(Box::new(helper)) };
+    let mut app = App::new(config, now);
     let mut bridge = if bridge_on {
         let port = std::env::var("PUPINUI_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(crate::BRIDGE_PORT);
         let s = pupin_ui::bridge::token(&cfg).and_then(|t| pupin_ui::bridge::Server::start(("127.0.0.1", port), crate::BRIDGE_MAGIC, t, || {})).map_err(|e| format!("bridge: {e}"))?;
@@ -53,6 +58,13 @@ pub fn run() -> Result<(), String> {
             }
         }
         app.tick(now);
+        link.want(app.adb_on(), now);
+        for ev in link.poll(now) {
+            app.adb_event(ev, now);
+        }
+        for r in app.adb_replies.drain(..) {
+            link.send(r);
+        }
         if app.light != lit {
             if app.light == Light::Off {
                 watcher = None;

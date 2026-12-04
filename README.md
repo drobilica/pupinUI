@@ -7,8 +7,9 @@ glance.
 Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 
 > **Status:** phase A works on the device: the home screen (Grid and Carousel), Settings
-> (Display, Battery, Power, About), launching apps, screen-off and low battery. Wi-Fi,
-> Bluetooth, Sound, Updates and the Terminal say *coming*.
+> (Display, Battery, Power, About, Developer with USB debugging), launching apps,
+> screen-off and low battery. Wi-Fi, Bluetooth, Sound, Updates and the Terminal say
+> *coming*.
 
 ## Design
 
@@ -30,7 +31,7 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 | Part | What it does |
 |---|---|
 | Launcher | lists installed apps, starts one, hands it the screen and keyboard, takes them back when it exits |
-| Settings | Wi-Fi, Bluetooth (including headphones), brightness, screen-off timer, sound, battery, date/time/locale, Updates, About, power off and reboot |
+| Settings | Wi-Fi, Bluetooth (including headphones), brightness, screen-off timer, sound, battery, date/time/locale, Updates, About, USB debugging, power off and reboot |
 | Terminal | a 40x10 shell on the device keyboard |
 
 Settings talks to NetworkManager, BlueZ and PipeWire over D-Bus; Updates uses apt.
@@ -88,6 +89,24 @@ agrees) it counts down 10 s and powers off cleanly. Plugging in a charger stops 
 countdown, and so does the gauge reading above 3% again. If power off fails, it is not
 tried again until the battery has charged. This also works while an app is running: the
 app is asked to quit first.
+
+## USB debugging
+
+On pupinOS, *Settings → Developer* turns adbd on and off (off by default; the state lives
+in systemd, not in settings.txt), shows whether a computer is attached, explains the OTG
+switch, and lists approved computers, each of which can be revoked after a confirmation.
+The page is hidden when `/usr/lib/pupinos/adb` is missing.
+
+While USB debugging is on, pupinUI stays connected to adbd's framework socket
+(`/dev/socket/adbd`). When an unknown computer connects, adbd asks; pupinUI wakes the
+screen and shows the computer's `user@host` and key fingerprint over whatever is on screen:
+*Allow once*, *Always allow* (saved through the helper) or *Deny*, which is selected first.
+While an app has the screen, or the battery counts down, the question waits; the computer
+shows "unauthorized" until it is answered. The socket is watched with inotify and
+reconnected after adbd restarts; nothing polls.
+
+In the simulator, `samples/fake-adb` stands in for the helper, and adbd's socket is
+`<runtime>/adbd` (or `$PUPINUI_ADB_SOCKET`).
 
 ## Apps
 

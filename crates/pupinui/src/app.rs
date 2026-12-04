@@ -1,6 +1,7 @@
 //! pupinUI's screens and state, independent of the panel: keys and time go in, a frame and
 //! requests (launch an app, power off, take a screenshot) come out.
 
+use crate::adb::{self, Adb};
 use crate::home::{self, Tile};
 use crate::probes::{About, Bt, Wifi};
 use crate::registry::{self, Source};
@@ -15,7 +16,7 @@ use pupin_ui::theme::{THEMES, Theme};
 use pupin_ui::ui::{self, BACK, CELL_H, IN_H, IN_W, IN_X, IN_Y, PAD, Row, Soft, Status, Tone, danger, soft};
 use pupin_ui::Key;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,10 @@ pub const COUNTDOWN: Duration = Duration::from_secs(10);
 /// Still running this long after asking for power off: it did not happen.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const MOVE_KEY: Key = Key::Char('\u{10}');
+const ONCE_KEY: Key = Key::Char('\u{11}');
+const ALWAYS_KEY: Key = Key::Char('\u{12}');
+const PROMPT_CHOICES: usize = 3;
+const PROMPT_DENY: usize = 2;
 const ICON: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +62,9 @@ enum Page {
     Battery,
     Power,
     About,
+    Developer,
+    Computers,
+    Revoke(usize),
     Coming(&'static str),
 }
 
@@ -174,6 +182,13 @@ pub struct App {
     /// A critical power off was already asked for; cleared by a charger or a fuller battery.
     critical_latched: bool,
     in_app: bool,
+    adb: Option<Box<dyn Adb>>,
+    adb_status: adb::Status,
+    computers: Vec<adb::Computer>,
+    prompts: VecDeque<adb::Prompt>,
+    prompt_sel: usize,
+    /// Answers for adbd, in the order its prompts came.
+    pub adb_replies: Vec<adb::Reply>,
     icons: RefCell<HashMap<PathBuf, Option<Image>>>,
     builtin_icons: [Image; 2],
     dirty: bool,
@@ -190,6 +205,8 @@ pub struct Config {
     pub sources: Vec<Source>,
     pub dirs: Option<Dirs>,
     pub probe: Box<dyn Probe>,
+    /// USB debugging, offered only with a helper.
+    pub adb: Option<Box<dyn Adb>>,
 }
 
 fn builtin(png: &[u8]) -> Image {
@@ -227,6 +244,12 @@ impl App {
             critical_seen: None,
             critical_latched: false,
             in_app: false,
+            adb: cfg.adb,
+            adb_status: adb::Status::default(),
+            computers: Vec::new(),
+            prompts: VecDeque::new(),
+            prompt_sel: PROMPT_DENY,
+            adb_replies: Vec::new(),
             icons: RefCell::new(HashMap::new()),
             builtin_icons: [builtin(include_bytes!("../assets/icons/settings.png")), builtin(include_bytes!("../assets/icons/terminal.png"))],
             dirty: true,
@@ -235,7 +258,161 @@ impl App {
             shot: false,
         };
         app.refresh_all(now);
+        app.adb_refresh(false);
         app
+    }
+
+    /// USB debugging is offered and adbd is running: keep its framework socket connected.
+    pub fn adb_on(&self) -> bool {
+        self.adb.is_some() && self.adb_status.on()
+    }
+
+    fn adb_refresh(&mut self, list: bool) {
+        let Some(a) = &self.adb else { return };
+        match a.status() {
+            Ok(s) => self.adb_status = s,
+            Err(e) => eprintln!("pupinui: adb status: {e}"),
+        }
+        if list {
+            match a.list() {
+                Ok(l) => self.computers = l,
+                Err(e) => eprintln!("pupinui: adb list: {e}"),
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn adb_page_open(&self) -> bool {
+        matches!(self.top(), Screen::Page { page: Page::Developer | Page::Computers | Page::Revoke(_), .. })
+    }
+
+    /// News from adbd's framework socket. A computer asking to connect wakes the screen and
+    /// is asked about over whatever is showing; while an app runs or the battery counts down,
+    /// it waits (the computer shows "unauthorized" meanwhile).
+    pub fn adb_event(&mut self, ev: adb::Event, now: Instant) {
+        use adb::{Event, Msg};
+        match ev {
+            Event::Lost => {
+                if !self.prompts.is_empty() {
+                    self.prompts.clear();
+                    self.dirty = true;
+                }
+                return;
+            }
+            Event::Msg(Msg::Prompt(key)) => {
+                let Some(p) = adb::Prompt::new(&key) else {
+                    self.adb_replies.push(adb::Reply::Deny);
+                    return;
+                };
+                if !self.prompts.iter().any(|q| q.key == p.key) {
+                    if self.prompts.is_empty() {
+                        self.prompt_sel = PROMPT_DENY;
+                    }
+                    self.prompts.push_back(p);
+                }
+                if !self.in_app {
+                    self.last_activity = now;
+                    self.set_light(Light::On, now);
+                }
+                self.dirty = true;
+            }
+            Event::Msg(Msg::Disconnected(key)) => {
+                if self.prompts.front().is_some_and(|p| p.key == key) {
+                    self.prompt_sel = PROMPT_DENY;
+                }
+                self.prompts.retain(|p| p.key != key);
+                self.dirty = true;
+            }
+            Event::Msg(Msg::Connected(_)) => {}
+        }
+        if self.adb_page_open() {
+            self.adb_refresh(true);
+        }
+    }
+
+    fn prompt(&self) -> Option<&adb::Prompt> {
+        if self.in_app || self.counting() || self.stopping() {
+            return None;
+        }
+        self.prompts.front()
+    }
+
+    fn prompt_key(&mut self, k: Key, now: Instant) {
+        match k.letter_arrows() {
+            k @ (Key::Up | Key::Down) => self.prompt_sel = cycle(self.prompt_sel, PROMPT_CHOICES, k == Key::Down),
+            Key::Enter => self.answer(self.prompt_sel, now),
+            ONCE_KEY => self.answer(0, now),
+            ALWAYS_KEY => self.answer(1, now),
+            Key::Esc => self.answer(PROMPT_DENY, now),
+            _ => {}
+        }
+    }
+
+    /// 0 allows once, 1 always (the key is saved first), anything else denies.
+    fn answer(&mut self, choice: usize, now: Instant) {
+        let Some(p) = self.prompts.front().cloned() else { return };
+        let label = if p.label.is_empty() { text::UNKNOWN_COMPUTER } else { p.label.as_str() };
+        match choice {
+            0 => self.adb_replies.push(adb::Reply::Allow),
+            1 => {
+                if let Some(a) = &self.adb
+                    && let Err(e) = a.allow(&p.key)
+                {
+                    return self.toast(text::adb_failed(&e), true, now);
+                }
+                self.adb_replies.push(adb::Reply::Allow);
+                self.toast(text::allowed(label), false, now);
+            }
+            _ => self.adb_replies.push(adb::Reply::Deny),
+        }
+        self.prompts.pop_front();
+        self.prompt_sel = PROMPT_DENY;
+        self.dirty = true;
+        if self.adb_page_open() {
+            self.adb_refresh(true);
+        }
+    }
+
+    fn adb_toggle(&mut self, now: Instant) {
+        let on = !self.adb_on();
+        if let Some(a) = &self.adb
+            && let Err(e) = a.set_enabled(on)
+        {
+            self.toast(text::adb_failed(&e), true, now);
+        }
+        self.adb_refresh(true);
+    }
+
+    fn revoke(&mut self, i: usize, now: Instant) {
+        let Some(c) = self.computers.get(i).cloned() else { return };
+        let label = if c.label.is_empty() { c.fingerprint.clone() } else { c.label.clone() };
+        if let Some(a) = &self.adb {
+            match a.revoke(&c.fingerprint) {
+                Ok(()) => self.toast(text::revoked(&label), false, now),
+                Err(e) => self.toast(text::adb_failed(&e), true, now),
+            }
+        }
+        self.adb_refresh(true);
+    }
+
+    fn adb_status_text(&self) -> String {
+        let s = &self.adb_status;
+        if !s.on() {
+            return text::OFF.into();
+        }
+        match s.usb.as_str() {
+            "configured" => text::ADB_CONNECTED.into(),
+            "" | "not attached" => text::ADB_WAITING.into(),
+            other => text::adb_usb(other),
+        }
+    }
+
+    fn categories(&self) -> Vec<(&'static str, Page)> {
+        let mut v = CATEGORIES.to_vec();
+        if self.adb.is_some() {
+            v.insert(4, (text::DEVELOPER, Page::Developer));
+        }
+        v
     }
 
     pub fn theme(&self) -> &'static Theme {
@@ -602,6 +779,14 @@ impl App {
             }
             _ => {}
         }
+        if self.prompt().is_some() {
+            self.help = false;
+            let k = match k {
+                Key::Char(d @ '4'..='8') => ui::soft_for(&self.softkeys(), d).unwrap_or(k),
+                k => k,
+            };
+            return self.prompt_key(k, now);
+        }
         if self.help {
             self.help = false;
             return;
@@ -651,9 +836,16 @@ impl App {
             Screen::Home => self.home_key(k),
             Screen::Settings { sel } => {
                 let k = k.letter_arrows();
+                let cats = self.categories();
                 match k {
-                    Key::Up | Key::Down => self.set_top(Screen::Settings { sel: cycle(sel, CATEGORIES.len(), k == Key::Down) }),
-                    Key::Enter | Key::Right => self.stack.push(Screen::Page { page: CATEGORIES[sel.min(CATEGORIES.len() - 1)].1, sel: 0 }),
+                    Key::Up | Key::Down => self.set_top(Screen::Settings { sel: cycle(sel, cats.len(), k == Key::Down) }),
+                    Key::Enter | Key::Right => {
+                        let page = cats[sel.min(cats.len() - 1)].1;
+                        self.stack.push(Screen::Page { page, sel: 0 });
+                        if page == Page::Developer {
+                            self.adb_refresh(true);
+                        }
+                    }
                     Key::Esc | Key::Left => self.pop(),
                     _ => {}
                 }
@@ -737,14 +929,27 @@ impl App {
     }
 
     fn page_key(&mut self, page: Page, sel: usize, k: Key, now: Instant) {
+        if let Page::Revoke(i) = page {
+            match k {
+                Key::Enter | Key::Right => {
+                    self.revoke(i, now);
+                    self.pop();
+                }
+                Key::Esc | Key::Left => self.pop(),
+                _ => {}
+            }
+            return;
+        }
         let rows = match page {
             Page::Display => DISPLAY_OPTS.len(),
             Page::Power => 2,
+            Page::Developer => 2,
+            Page::Computers => self.computers.len(),
             _ => 0,
         };
         match k {
             Key::Esc => return self.pop(),
-            Key::Left if rows == 0 || page == Page::Power => return self.pop(),
+            Key::Left if rows == 0 || page == Page::Power || page == Page::Computers => return self.pop(),
             Key::Enter if rows == 0 => return self.pop(),
             Key::Up | Key::Down if rows > 0 => return self.set_top(Screen::Page { page, sel: cycle(sel, rows, k == Key::Down) }),
             _ => {}
@@ -767,6 +972,12 @@ impl App {
                 }
                 self.settings_dirty = true;
             }
+            Page::Developer if sel == 0 && matches!(k, Key::Left | Key::Right | Key::Enter) => self.adb_toggle(now),
+            Page::Developer if matches!(k, Key::Enter | Key::Right) => {
+                self.stack.push(Screen::Page { page: Page::Computers, sel: 0 });
+                self.adb_refresh(true);
+            }
+            Page::Computers if matches!(k, Key::Enter | Key::Right) => self.stack.push(Screen::Page { page: Page::Revoke(sel.min(rows - 1)), sel: 0 }),
             Page::Power if matches!(k, Key::Enter | Key::Right) => {
                 self.request_power(if sel == 0 { Power::Off } else { Power::Reboot }, now);
             }
@@ -775,6 +986,9 @@ impl App {
     }
 
     pub fn softkeys(&self) -> Vec<Soft> {
+        if self.prompt().is_some() {
+            return vec![soft(text::DENY, Key::Esc), soft(text::ONCE, ONCE_KEY), soft(text::ALWAYS, ALWAYS_KEY)];
+        }
         if self.help {
             return vec![soft("Close", Key::Esc)];
         }
@@ -784,6 +998,9 @@ impl App {
             Screen::Settings { .. } => vec![BACK, soft(text::OPEN, Key::Enter)],
             Screen::Page { page: Page::Display, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::Power, sel } => vec![BACK, danger(if sel == 0 { text::POWER_OFF } else { text::REBOOT }, Key::Enter)],
+            Screen::Page { page: Page::Developer, sel } => vec![BACK, soft(if sel == 0 { text::CHANGE } else { text::OPEN }, Key::Enter)],
+            Screen::Page { page: Page::Computers, .. } if !self.computers.is_empty() => vec![BACK, danger(text::REVOKE, Key::Enter)],
+            Screen::Page { page: Page::Revoke(_), .. } => vec![BACK, danger(text::REVOKE, Key::Enter)],
             Screen::Page { .. } => vec![BACK],
             Screen::Countdown { .. } | Screen::Stopping { .. } => vec![],
         }
@@ -809,7 +1026,9 @@ impl App {
 
     pub fn draw(&self, c: &mut Canvas) {
         let th = self.theme();
-        if self.help {
+        if let Some(p) = self.prompt() {
+            self.draw_prompt(c, th, p);
+        } else if self.help {
             ui::help_screen(c, th, &self.help_keys());
         } else {
             match self.top() {
@@ -919,14 +1138,18 @@ impl App {
             Page::Battery => (self.battery.as_ref().map(|b| format!("{}%", b.pct)).unwrap_or_default(), Tone::Live),
             Page::Power => (String::new(), Tone::Dim),
             Page::About => (concat!("v", env!("CARGO_PKG_VERSION")).into(), Tone::Dim),
+            Page::Developer if self.adb_on() => (text::ON.into(), Tone::Live),
+            Page::Developer => (text::OFF.into(), Tone::Dim),
             Page::Coming(_) => (text::COMING.into(), Tone::Dim),
+            Page::Computers | Page::Revoke(_) => (String::new(), Tone::Dim),
         }
     }
 
     fn draw_settings(&self, c: &mut Canvas, th: &Theme, sel: usize) {
         self.bar(c, &[text::SETTINGS]);
-        let details: Vec<(String, Tone)> = CATEGORIES.iter().map(|(_, p)| self.category_detail(*p)).collect();
-        let rows: Vec<Row> = CATEGORIES.iter().zip(&details).map(|((name, _), (d, t))| Row { label: name, right: d, right_tone: *t }).collect();
+        let cats = self.categories();
+        let details: Vec<(String, Tone)> = cats.iter().map(|(_, p)| self.category_detail(*p)).collect();
+        let rows: Vec<Row> = cats.iter().zip(&details).map(|((name, _), (d, t))| Row { label: name, right: d, right_tone: *t }).collect();
         ui::page_list(c, th, &rows, sel);
     }
 
@@ -946,8 +1169,12 @@ impl App {
 
     fn draw_page(&self, c: &mut Canvas, th: &Theme, page: Page, sel: usize) {
         let f = &fonts().s;
-        let name = CATEGORIES.iter().find(|(_, p)| *p == page).map_or(text::TERMINAL, |(n, _)| n);
-        let crumbs: Vec<&str> = if page == Page::Coming(text::TERMINAL) { vec![text::TERMINAL] } else { vec![text::SETTINGS, name] };
+        let name = self.categories().iter().find(|(_, p)| *p == page).map_or(text::TERMINAL, |(n, _)| n);
+        let crumbs: Vec<&str> = match page {
+            Page::Computers | Page::Revoke(_) => vec![text::SETTINGS, text::DEVELOPER, text::COMPUTERS],
+            _ if page == Page::Coming(text::TERMINAL) => vec![text::TERMINAL],
+            _ => vec![text::SETTINGS, name],
+        };
         self.bar(c, &crumbs);
         match page {
             Page::Display => {
@@ -996,6 +1223,34 @@ impl App {
                 let rows: Vec<(&str, &str)> = rows.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 ui::fields(c, th, IN_Y, 11 * ui::CELL_W, &rows);
             }
+            Page::Developer => {
+                let on = self.adb_on();
+                let toggle = format!("← {} →", if on { text::ON } else { text::OFF });
+                let count = self.computers.len().to_string();
+                let rows = [Row { label: text::USB_DEBUGGING, right: &toggle, right_tone: Tone::Live }, Row { label: text::APPROVED, right: &count, right_tone: Tone::Dim }];
+                ui::list(c, th, IN_X, IN_Y, IN_W, rows.len(), &rows, sel);
+                ui::fields(c, th, IN_Y + 2 * CELL_H, 8 * ui::CELL_W, &[(text::STATUS, &self.adb_status_text())]);
+                let tail: &[&str] = if on { &text::ADB_GUIDE_DONE } else { &text::ADB_NOTE };
+                for (i, line) in text::ADB_GUIDE.iter().chain(tail).enumerate() {
+                    f.draw(c, IN_X, IN_Y + (3 + i as i32) * CELL_H, line, th.dim);
+                }
+            }
+            Page::Computers if self.computers.is_empty() => ui::message(c, th, IN_Y, text::NO_COMPUTERS, &text::NO_COMPUTERS_BODY),
+            Page::Computers => {
+                let rows: Vec<Row> = self
+                    .computers
+                    .iter()
+                    .map(|k| Row { label: if k.label.is_empty() { text::UNKNOWN_COMPUTER } else { &k.label }, right: &k.fingerprint, right_tone: Tone::Dim })
+                    .collect();
+                ui::page_list(c, th, &rows, sel);
+            }
+            Page::Revoke(i) => {
+                if let Some(k) = self.computers.get(i) {
+                    let title = ui::fit_chars(&text::revoke_title(if k.label.is_empty() { text::UNKNOWN_COMPUTER } else { &k.label }), 38);
+                    let key = format!("{} {}", text::KEY_LABEL, k.fingerprint);
+                    ui::message(c, th, IN_Y, &title, &[&key, "", text::REVOKE_BODY[0], text::REVOKE_BODY[1]]);
+                }
+            }
             Page::Coming(what) => {
                 let now = match what {
                     text::WIFI => Some(match &self.wifi {
@@ -1017,6 +1272,18 @@ impl App {
                 ui::message(c, th, IN_Y, &title, &body);
             }
         }
+    }
+
+    fn draw_prompt(&self, c: &mut Canvas, th: &Theme, p: &adb::Prompt) {
+        let f = &fonts().s;
+        self.bar(c, &[text::USB_DEBUGGING]);
+        f.draw(c, IN_X, IN_Y, &text::prompt_title(self.prompts.len()), th.accent);
+        let label = if p.label.is_empty() { text::UNKNOWN_COMPUTER } else { &p.label };
+        f.draw(c, IN_X, IN_Y + CELL_H, &ui::fit_chars(label, 38), th.text);
+        ui::fields(c, th, IN_Y + 2 * CELL_H, 4 * ui::CELL_W, &[(text::KEY_LABEL, &p.fingerprint)]);
+        let rows = [text::ALLOW_ONCE, text::ALWAYS_ALLOW, text::DENY].map(|label| Row { label, right: "", right_tone: Tone::Dim });
+        ui::list(c, th, IN_X, IN_Y + 3 * CELL_H + CELL_H / 2, IN_W, rows.len(), &rows, self.prompt_sel);
+        ui::softkey_bar(c, th, &self.softkeys());
     }
 
     fn draw_countdown(&self, c: &mut Canvas, th: &Theme, until: Instant) {
@@ -1096,6 +1363,10 @@ mod tests {
     }
 
     fn setup(tag: &str, apps: &[&str]) -> T {
+        setup_with(tag, apps, None)
+    }
+
+    fn setup_with(tag: &str, apps: &[&str], adb: Option<Box<dyn Adb>>) -> T {
         let root = std::env::temp_dir().join(format!("pupinui-app-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let appdir = root.join("apps");
@@ -1116,6 +1387,7 @@ mod tests {
             sources: vec![Source::native(&appdir)],
             dirs: Some(dirs),
             probe: Box::new(probe.clone()),
+            adb,
         };
         T { app: App::new(cfg, t0), probe, root, t0 }
     }
@@ -1432,6 +1704,198 @@ mod tests {
         assert!(saved.contains("theme: Instrument") && saved.contains("home: carousel"), "{saved}");
         t.app.key(Key::BrightnessDown, now);
         assert_eq!(t.app.settings.brightness, 50);
+    }
+
+    #[derive(Default)]
+    struct AdbState {
+        on: bool,
+        usb: String,
+        computers: Vec<adb::Computer>,
+        allowed: Vec<String>,
+        fail: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeAdb(Rc<RefCell<AdbState>>);
+
+    impl Adb for FakeAdb {
+        fn status(&self) -> std::io::Result<adb::Status> {
+            let s = self.0.borrow();
+            Ok(adb::Status { adbd: (if s.on { "active" } else { "inactive" }).into(), usb: s.usb.clone() })
+        }
+        fn list(&self) -> std::io::Result<Vec<adb::Computer>> {
+            Ok(self.0.borrow().computers.clone())
+        }
+        fn set_enabled(&self, on: bool) -> std::io::Result<()> {
+            if self.0.borrow().fail {
+                return Err(std::io::Error::other("sudo: a password is required"));
+            }
+            self.0.borrow_mut().on = on;
+            Ok(())
+        }
+        fn allow(&self, key: &str) -> std::io::Result<()> {
+            if self.0.borrow().fail {
+                return Err(std::io::Error::other("disk full"));
+            }
+            let p = adb::Prompt::new(key).unwrap();
+            let mut s = self.0.borrow_mut();
+            s.allowed.push(key.into());
+            s.computers.push(adb::Computer { fingerprint: p.fingerprint, label: p.label });
+            Ok(())
+        }
+        fn revoke(&self, fp: &str) -> std::io::Result<()> {
+            self.0.borrow_mut().computers.retain(|c| c.fingerprint != fp);
+            Ok(())
+        }
+    }
+
+    const KEY2: &str = "aGVsbG8gd29ybGQ= bob@desk";
+
+    fn with_adb(tag: &str, on: bool) -> (T, FakeAdb) {
+        let fake = FakeAdb::default();
+        fake.0.borrow_mut().on = on;
+        fake.0.borrow_mut().usb = "not attached".into();
+        (setup_with(tag, &["A"], Some(Box::new(fake.clone()))), fake)
+    }
+
+    fn pk(key: &str) -> adb::Event {
+        adb::Event::Msg(adb::Msg::Prompt(key.into()))
+    }
+
+    #[test]
+    fn a_computer_asking_wakes_the_screen_and_enter_denies_by_default() {
+        let (mut t, _) = with_adb("prompt", true);
+        let t0 = t.t0;
+        t.app.light = Light::Off;
+        t.app.key(Key::Enter, t0);
+        t.app.key(Key::Enter, t0);
+        assert!(t.app.adb_on());
+        t.app.adb_event(pk(adb::tests::KEY), t0);
+        assert_eq!(t.app.light, Light::On, "the prompt wakes the screen");
+        let text = screen_text(&t.app);
+        assert!(text.contains("Allow USB debugging?") && text.contains("alice@laptop") && text.contains(">Deny"), "{text}");
+        t.app.key(Key::Enter, t0);
+        assert_eq!(t.app.adb_replies, [adb::Reply::Deny]);
+        assert!(t.app.prompt().is_none());
+        assert_eq!(t.app.top(), Screen::Settings { sel: 0 }, "back where it was");
+    }
+
+    #[test]
+    fn always_allow_saves_the_key_and_once_does_not() {
+        let (mut t, fake) = with_adb("always", true);
+        let t0 = t.t0;
+        t.app.adb_event(pk(adb::tests::KEY), t0);
+        t.app.adb_event(pk(KEY2), t0);
+        t.app.adb_event(pk(KEY2), t0);
+        assert!(screen_text(&t.app).contains("(1/2)"));
+        t.app.key(Key::Char('8'), t0);
+        assert_eq!(fake.0.borrow().allowed, [adb::tests::KEY]);
+        assert!(screen_text(&t.app).contains("bob@desk"));
+        t.app.key(Key::Char('6'), t0);
+        assert_eq!(t.app.adb_replies, [adb::Reply::Allow, adb::Reply::Allow]);
+        assert_eq!(fake.0.borrow().allowed.len(), 1, "once is not saved");
+        assert!(t.app.prompts.is_empty());
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_prompt_and_bad_or_gone_keys_are_handled() {
+        let (mut t, fake) = with_adb("failsave", true);
+        let t0 = t.t0;
+        fake.0.borrow_mut().fail = true;
+        t.app.adb_event(pk(adb::tests::KEY), t0);
+        t.app.key(Key::Char('7'), t0);
+        assert!(t.app.adb_replies.is_empty() && t.app.prompt().is_some());
+        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("disk full")));
+        t.app.adb_event(adb::Event::Msg(adb::Msg::Disconnected(adb::tests::KEY.into())), t0);
+        assert!(t.app.prompt().is_none(), "the computer left");
+        t.app.adb_event(pk("%%% me@pc"), t0);
+        assert_eq!(t.app.adb_replies, [adb::Reply::Deny], "a malformed key is refused at once");
+        t.app.adb_event(pk(KEY2), t0);
+        t.app.adb_event(adb::Event::Lost, t0);
+        assert!(t.app.prompts.is_empty(), "adbd asks again after reconnecting");
+    }
+
+    #[test]
+    fn prompts_wait_for_a_running_app_and_the_battery_countdown() {
+        let (mut t, _) = with_adb("queue", true);
+        let t0 = t.t0;
+        t.app.app_started();
+        t.app.light = Light::Dim;
+        t.app.adb_event(pk(adb::tests::KEY), t0);
+        assert_eq!(t.app.light, Light::Dim, "no wake while an app has the screen");
+        assert!(t.app.prompt().is_none());
+        t.app.app_finished("a", Ok(std::os::unix::process::ExitStatusExt::from_raw(0)), t0);
+        assert!(screen_text(&t.app).contains("Allow USB debugging?"));
+        set_battery(&t, 2, "Discharging", None);
+        t.app.battery_check(t0);
+        t.app.tick(t0 + CRITICAL_CONFIRM);
+        assert!(screen_text(&t.app).contains("Power off in"), "the countdown comes first");
+        t.app.key(Key::Esc, t0 + CRITICAL_CONFIRM);
+        assert!(t.app.adb_replies.is_empty());
+    }
+
+    #[test]
+    fn the_developer_page_toggles_lists_and_revokes() {
+        let (mut t, fake) = with_adb("developer", false);
+        let t0 = t.t0;
+        t.app.key(Key::Enter, t0);
+        assert!(screen_text(&t.app).contains("Developer"));
+        for _ in 0..4 {
+            t.app.key(Key::Down, t0);
+        }
+        t.app.key(Key::Enter, t0);
+        let text = screen_text(&t.app);
+        assert!(text.contains("USB debugging") && text.contains("Off") && text.contains("Slide LEFT"), "{text}");
+        fake.0.borrow_mut().usb = "configured".into();
+        t.app.key(Key::Enter, t0);
+        assert!(fake.0.borrow().on && t.app.adb_on());
+        assert!(screen_text(&t.app).contains("Connected"));
+        fake.0.borrow_mut().fail = true;
+        t.app.key(Key::Right, t0);
+        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("password")));
+        assert!(t.app.adb_on(), "still on after a failed change");
+        fake.0.borrow_mut().fail = false;
+        fake.0.borrow_mut().computers = vec![adb::Computer { fingerprint: "0123456789abcdef".into(), label: "alice@laptop".into() }];
+        t.app.key(Key::Down, t0);
+        t.app.key(Key::Enter, t0);
+        assert!(screen_text(&t.app).contains("alice@laptop"));
+        t.app.key(Key::Enter, t0);
+        assert!(screen_text(&t.app).contains("Revoke alice@laptop?"));
+        assert!(fake.0.borrow().computers.len() == 1, "nothing happens before the confirmation");
+        t.app.key(Key::Char('8'), t0);
+        assert!(fake.0.borrow().computers.is_empty());
+        assert!(screen_text(&t.app).contains("No approved computers"));
+    }
+
+    #[test]
+    fn usb_debugging_screens_fit_the_panel() {
+        let (mut t, fake) = with_adb("adblayout", true);
+        fake.0.borrow_mut().computers = vec![adb::Computer { fingerprint: "0123456789abcdef".into(), label: "a-very-long-user-name@a-very-long-host-name.example".into() }];
+        let screens = [
+            Screen::Page { page: Page::Developer, sel: 0 },
+            Screen::Page { page: Page::Developer, sel: 1 },
+            Screen::Page { page: Page::Computers, sel: 0 },
+            Screen::Page { page: Page::Revoke(0), sel: 0 },
+        ];
+        for theme in 0..THEMES.len() {
+            t.app.settings.theme = theme;
+            for on in [false, true] {
+                fake.0.borrow_mut().on = on;
+                t.app.adb_refresh(true);
+                for s in screens {
+                    t.app.stack = vec![Screen::Home, Screen::Settings { sel: 4 }, s];
+                    let mut c = Canvas::new();
+                    t.app.draw(&mut c);
+                    assert!(c.layout_problems().is_empty(), "{s:?}: {:?}\n{}", c.layout_problems(), t.app.text_dump(&c));
+                }
+            }
+            t.app.stack = vec![Screen::Home];
+            t.app.prompts = [adb::tests::KEY, KEY2].iter().filter_map(|k| adb::Prompt::new(k)).collect();
+            let mut c = Canvas::new();
+            t.app.draw(&mut c);
+            assert!(c.layout_problems().is_empty(), "{:?}\n{}", c.layout_problems(), t.app.text_dump(&c));
+            t.app.prompts.clear();
+        }
     }
 
     #[test]

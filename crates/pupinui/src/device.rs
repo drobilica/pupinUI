@@ -1,6 +1,8 @@
 //! The device main loop: sleeps in poll() on the keyboard, signals, one timer, inotify,
-//! fuel gauge uevents and the debug bridge, and wakes only when one of them has news.
+//! fuel gauge uevents, adbd's framework socket and the debug bridge, and wakes only when one
+//! of them has news.
 
+use crate::adb;
 use crate::app::{self, App, Config, Light, Power, RealProbe};
 use crate::registry;
 use crate::settings::{self, Settings};
@@ -158,7 +160,14 @@ pub fn run() -> io::Result<()> {
     let bridge_on = settings.bridge || std::env::var("PUPINUI_BRIDGE").is_ok_and(|v| v == "1");
     let now = Instant::now();
     let mut app = App::new(
-        Config { settings, settings_path: Some(settings_path), sources: registry::sources(), dirs: dirs.clone(), probe: Box::new(RealProbe) },
+        Config {
+            settings,
+            settings_path: Some(settings_path),
+            sources: registry::sources(),
+            dirs: dirs.clone(),
+            probe: Box::new(RealProbe),
+            adb: adb::Helper::find().map(|h| Box::new(h) as Box<dyn adb::Adb>),
+        },
         now,
     );
     let timer = Timer::new()?;
@@ -183,9 +192,14 @@ pub fn run() -> io::Result<()> {
     let mut canvas = Canvas::new();
     let mut lit = app.light;
     let mut power_job: Option<PowerJob> = None;
+    let mut link = adb::Link::new(adb::Link::socket_path());
     let result = loop {
         let now = Instant::now();
         app.tick(now);
+        link.want(app.adb_on(), now);
+        for r in app.adb_replies.drain(..) {
+            link.send(r);
+        }
         if app.light != lit {
             if app.light == Light::Off {
                 watcher = None;
@@ -255,7 +269,7 @@ pub fn run() -> io::Result<()> {
                 }
             }
         }
-        let next = earliest(earliest(app.next_deadline(now), kb.repeat_at()), power_job.as_ref().map(|j| j.deadline));
+        let next = [app.next_deadline(now), kb.repeat_at(), power_job.as_ref().map(|j| j.deadline), link.retry_at()].into_iter().flatten().min();
         timer.arm(next, now);
         let mut fds = [
             pfd(Some(kb.as_raw_fd())),
@@ -264,6 +278,8 @@ pub fn run() -> io::Result<()> {
             pfd(watcher.as_ref().map(|w| w.as_raw_fd())),
             pfd(uevents.as_ref().map(|u| u.as_raw_fd())),
             pfd((wake_fd >= 0).then_some(wake_fd)),
+            pfd(link.fds()[0]),
+            pfd(link.fds()[1]),
         ];
         poll(&mut fds);
         let now = Instant::now();
@@ -299,6 +315,11 @@ pub fn run() -> io::Result<()> {
         }
         if ready(4) && uevents.as_ref().is_some_and(power_uevents) {
             app.battery_check(now);
+        }
+        if ready(6) || ready(7) || link.retry_at().is_some_and(|t| t <= now) {
+            for ev in link.poll(now) {
+                app.adb_event(ev, now);
+            }
         }
         if ready(5) {
             drain(wake_fd);

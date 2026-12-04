@@ -1,0 +1,33 @@
+#!/bin/sh
+# Stands in for pupinOS's /usr/lib/pupinos/adb in the simulator. State lives in
+# $PUPINUI_FAKE_ADB; write a USB state such as "configured" to its usb file.
+d="${PUPINUI_FAKE_ADB:-${PUPINUI_RUNTIME:-${XDG_RUNTIME_DIR:-/tmp}/pupinui}/fake-adb}"
+mkdir -p "$d" && touch "$d/keys"
+fp() { printf %s "$1" | base64 -d 2>/dev/null | sha256sum | cut -c1-16; }
+case "$1" in
+enable) touch "$d/on" ;;
+disable) rm -f "$d/on" ;;
+status)
+    if [ -e "$d/on" ]; then echo adbd=active; else echo adbd=inactive; fi
+    echo "usb=$(cat "$d/usb" 2>/dev/null || echo 'not attached')"
+    ;;
+list)
+    while read -r blob label; do
+        [ -n "$blob" ] && printf '%s\t%s\n' "$(fp "$blob")" "$label"
+    done <"$d/keys"
+    ;;
+allow)
+    read -r blob label
+    printf %s "$blob" | base64 -d >/dev/null 2>&1 || { echo "not an adb key" >&2; exit 1; }
+    echo "$blob $label" >>"$d/keys"
+    fp "$blob"
+    ;;
+revoke)
+    : >"$d/keys.new"
+    while read -r blob label; do
+        [ "$(fp "$blob")" = "$2" ] || echo "$blob $label" >>"$d/keys.new"
+    done <"$d/keys"
+    mv "$d/keys.new" "$d/keys"
+    ;;
+*) echo "usage: fake-adb enable|disable|status|list|allow|revoke FINGERPRINT" >&2; exit 2 ;;
+esac
