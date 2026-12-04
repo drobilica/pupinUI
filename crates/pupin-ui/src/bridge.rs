@@ -3,7 +3,7 @@
 //! Protocol, one line per request: the client says `<magic> 1 <token>` and gets `ok 320 170`;
 //! then `key <name>` presses a key, `text` answers a `T` message (u32 length + UTF-8) and
 //! `shot` an `F` message (u16 first row, u16 rows, RGB565 little-endian). `text` and `shot`
-//! wait until the keys sent before them have been handled and drawn. Threads block on their
+//! wait until the keys sent before them have been handled and the screen published again. Threads block on their
 //! sockets: nothing runs while nobody is connected.
 
 use crate::gfx::{Canvas, H, W};
@@ -43,6 +43,7 @@ pub fn token(dir: &Path) -> io::Result<String> {
 
 struct Snapshot {
     done: u64,
+    generation: u64,
     px: Vec<u16>,
     text: String,
 }
@@ -76,7 +77,7 @@ impl Server {
         let shared = Arc::new(Shared {
             magic: magic.to_string(),
             token,
-            snap: Mutex::new(Snapshot { done: 0, px: vec![0; (W * H) as usize], text: String::new() }),
+            snap: Mutex::new(Snapshot { done: 0, generation: 0, px: vec![0; (W * H) as usize], text: String::new() }),
             drawn: Condvar::new(),
             sent: AtomicU64::new(0),
             clients: AtomicUsize::new(0),
@@ -116,6 +117,11 @@ impl Server {
         keys
     }
 
+    /// Drops keys that arrived while another program had the screen.
+    pub fn keys_discard(&mut self) {
+        self.keys();
+    }
+
     /// The screen as it is after the keys taken so far; cheap while nobody is connected.
     pub fn publish(&self, canvas: &Canvas, text: impl FnOnce() -> String) {
         if self.clients() == 0 {
@@ -127,6 +133,7 @@ impl Server {
             s.text = text();
         }
         s.done = self.taken;
+        s.generation += 1;
         drop(s);
         self.shared.drawn.notify_all();
     }
@@ -187,9 +194,10 @@ fn serve(conn: TcpStream, sh: &Shared) -> io::Result<()> {
         match line.trim() {
             "text" | "shot" => {
                 let want = sh.sent.load(Ordering::Relaxed);
-                (sh.wake)();
                 let snap = lock(&sh.snap);
-                let (snap, _) = sh.drawn.wait_timeout_while(snap, SETTLE, |s| s.done < want).unwrap_or_else(|e| e.into_inner());
+                let seen = snap.generation;
+                (sh.wake)();
+                let (snap, _) = sh.drawn.wait_timeout_while(snap, SETTLE, |s| s.done < want || s.generation == seen).unwrap_or_else(|e| e.into_inner());
                 let msg = if line.trim() == "text" { message(b'T', snap.text.as_bytes()) } else { frame(&snap.px) };
                 drop(snap);
                 out.write_all(&msg)?;
@@ -290,7 +298,10 @@ mod tests {
         }
         assert_eq!(got, vec![Key::Enter, Key::Char('x')]);
         canvas.fill(0, 20, W, 4, Rgb(255, 0, 0));
-        server.publish(&canvas, || "after two keys".into());
+        while !client.is_finished() {
+            server.publish(&canvas, || "after two keys".into());
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let (text, shot) = client.join().unwrap();
         assert_eq!(text, "after two keys");
         assert_eq!(shot.px[(21 * W) as usize], Rgb(255, 0, 0).to565());

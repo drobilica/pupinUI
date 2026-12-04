@@ -131,7 +131,59 @@ pub fn fit_crumbs(crumbs: &[&str], room: usize) -> Vec<String> {
     v
 }
 
+/// What the status bar shows right of the breadcrumb, besides the battery.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Status<'a> {
+    pub clock: Option<&'a str>,
+    pub wifi: bool,
+    pub bt: bool,
+    /// Position `.0` of `.1`, as page dots.
+    pub page: Option<(usize, usize)>,
+}
+
+const WIFI: [&str; 9] = ["..#####..", ".#.....#.", "#..###..#", "..#...#..", ".#.###.#.", "...#.#...", "....#....", "....#....", "........."];
+const BT: [&str; 11] = ["..##...", "..#.#..", "#.#..#.", ".##.#..", "..##...", ".##.#..", "#.#..#.", "..#.#..", "..##...", ".......", "......."];
+
+fn glyph(c: &mut Canvas, x: i32, rows: &[&str], col: Rgb) -> i32 {
+    let top = (CELL_H - rows.len() as i32) / 2;
+    for (y, row) in rows.iter().enumerate() {
+        for (i, b) in row.bytes().enumerate() {
+            if b == b'#' {
+                c.fill_px(x + i as i32, top + y as i32, 1, 1, col);
+            }
+        }
+    }
+    rows[0].len() as i32
+}
+
+/// The status bar: breadcrumb (shortened to fit), then right to left battery, clock, page
+/// dots and the Wi-Fi and Bluetooth glyphs.
+pub fn status_bar(c: &mut Canvas, th: &Theme, crumbs: &[&str], st: &Status) {
+    let mut right: Vec<(&str, Tone)> = Vec::new();
+    if let Some(t) = st.clock {
+        right.push((t, Tone::Text));
+    }
+    chrome_inner(c, th, crumbs, &right, |c, mut x| {
+        if let Some((i, n)) = st.page.filter(|(_, n)| *n > 1) {
+            x = page_dots(c, th, x - CELL_W, n, i);
+        }
+        if st.bt {
+            x -= CELL_W + 7;
+            glyph(c, x, &BT, th.text);
+        }
+        if st.wifi {
+            x -= CELL_W + 9;
+            glyph(c, x, &WIFI, th.text);
+        }
+        x
+    });
+}
+
 pub fn chrome(c: &mut Canvas, th: &Theme, crumbs: &[&str], right: &[(&str, Tone)]) {
+    chrome_inner(c, th, crumbs, right, |_, x| x);
+}
+
+fn chrome_inner(c: &mut Canvas, th: &Theme, crumbs: &[&str], right: &[(&str, Tone)], more: impl FnOnce(&mut Canvas, i32) -> i32) {
     if DEBUG.load(Ordering::Relaxed) {
         *CRUMBS.lock().unwrap_or_else(|e| e.into_inner()) = crumbs.join(" > ");
     }
@@ -152,6 +204,7 @@ pub fn chrome(c: &mut Canvas, th: &Theme, crumbs: &[&str], right: &[(&str, Tone)
     let rw = spans_width(right);
     let rx = if rw > 0 { bx - 8 - rw } else { bx };
     spans(c, th, rx, 0, right);
+    let rx = more(c, rx);
 
     let room = ((rx - CELL_W - PAD) / CELL_W).max(4) as usize;
     let mut x = PAD;

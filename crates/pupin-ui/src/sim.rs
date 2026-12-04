@@ -1,6 +1,7 @@
 //! A desktop window standing in for the panel and keyboard (feature `sim`).
 //! Arrows, Enter, Esc, Backspace and letters type as on the device; F1 is Help; a click on
-//! the softkey bar presses the number key under it.
+//! the softkey bar presses the number key under it. F5/F6 brightness, F7/F8 volume, F9 mute
+//! and F12 screenshot stand in for the Fn-layer keys.
 
 use crate::gfx::{Canvas, H, W, expand565};
 use crate::key::Key;
@@ -29,13 +30,15 @@ impl Window {
         self.win.set_title(title);
     }
 
-    /// Shows `canvas`, or black while the screen is off; waits for the next frame.
-    pub fn show(&mut self, canvas: &Canvas, dark: bool) {
+    /// Shows `canvas` at `light` percent (0 is a dark screen); waits for the next frame.
+    pub fn show(&mut self, canvas: &Canvas, light: u8) {
         let (s, w) = (self.scale, W as usize * self.scale);
+        let k = u32::from(light.min(100));
         for (i, px) in self.buf.iter_mut().enumerate() {
             let (x, y) = (i % w / s, i / w / s);
-            let (r, g, b) = if dark { (0, 0, 0) } else { expand565(canvas.px[y * W as usize + x]) };
-            *px = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+            let (r, g, b) = expand565(canvas.px[y * W as usize + x]);
+            let f = |v: u8| v as u32 * k / 100;
+            *px = f(r) << 16 | f(g) << 8 | f(b);
         }
         let _ = self.win.update_with_buffer(&self.buf, w, H as usize * s);
     }
@@ -69,6 +72,12 @@ fn map(k: K, shift: bool) -> Option<Key> {
         K::Escape => Key::Esc,
         K::Backspace => Key::Back,
         K::F1 => Key::Help,
+        K::F5 => Key::BrightnessDown,
+        K::F6 => Key::BrightnessUp,
+        K::F7 => Key::VolumeDown,
+        K::F8 => Key::VolumeUp,
+        K::F9 => Key::Mute,
+        K::F12 => Key::Screenshot,
         K::Space => Key::Char(' '),
         K::Minus => Key::Char(if shift { '_' } else { '-' }),
         other => {

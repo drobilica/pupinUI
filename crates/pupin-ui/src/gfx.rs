@@ -108,7 +108,7 @@ impl Canvas {
         }
     }
 
-    fn fill_px(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb) {
+    pub fn fill_px(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb) {
         let (x0, y0) = (x.max(0), y.max(0));
         let (x1, y1) = ((x + w).min(W), (y + h).min(H));
         if x0 >= x1 || y0 >= y1 {

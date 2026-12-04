@@ -1,4 +1,6 @@
-//! The CardputerZero keyboard (tca8418) through evdev.
+//! The CardputerZero keyboard (tca8418) through evdev. The kernel driver does the Fn and Sym
+//! layers itself: Fn+F/X/Z/C are arrows, Fn+H Help, Fn+U/I brightness, Fn+S/D volume, Fn+A
+//! mute, Fn+J SysRq (screenshot).
 //! Derived from zerotag's input.rs, MIT, Copyright (c) 2026 sukoshi1507.
 
 use crate::key::Key;
@@ -120,7 +122,7 @@ impl AsRawFd for Keyboard {
 }
 
 fn repeats(code: u16) -> bool {
-    matches!(code, 103 | 108 | 105 | 106 | 33 | 45 | 44 | 46 | 14 | 111)
+    matches!(code, 103 | 108 | 105 | 106 | 33 | 45 | 44 | 46 | 14 | 111 | 224 | 225 | 114 | 115)
 }
 
 /// An evdev key code as a key; Shift picks capitals and the upper symbols.
@@ -140,6 +142,12 @@ pub fn map_key(code: u16, shift: bool) -> Option<Key> {
         105 => Key::Left,
         106 => Key::Right,
         138 => Key::Help,
+        224 => Key::BrightnessDown,
+        225 => Key::BrightnessUp,
+        114 => Key::VolumeDown,
+        115 => Key::VolumeUp,
+        113 => Key::Mute,
+        99 => Key::Screenshot,
         2..=11 => Key::Char(pick(b"1234567890", b"!@#$%^&*()", (code - 2) as usize)),
         12 | 71 => alt('-', '_'),
         70 => Key::Char('_'),
@@ -174,6 +182,8 @@ mod tests {
         assert_eq!(map_key(5, true), Some(Key::Char('$')));
         assert_eq!(map_key(16, true), Some(Key::Char('Q')));
         assert_eq!(map_key(28, false), Some(Key::Enter));
+        assert_eq!(map_key(225, false), Some(Key::BrightnessUp));
+        assert_eq!(map_key(99, false), Some(Key::Screenshot));
         assert_eq!(map_key(999, false), None);
     }
 }
