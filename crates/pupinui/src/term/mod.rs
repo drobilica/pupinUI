@@ -227,6 +227,7 @@ fn login_shell() -> Command {
     let mut c = Command::new(&shell);
     c.arg0(format!("-{name}"));
     c.current_dir(&home).env("HOME", &home).env("SHELL", &shell).env("TERM", TERM).env("COLUMNS", COLS.to_string()).env("LINES", ROWS.to_string());
+    c.env("PROMPT_COMMAND", r#"PS1='\W\$ '"#);
     if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
         c.env("LANG", "C.UTF-8");
     }

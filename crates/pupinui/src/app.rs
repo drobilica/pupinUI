@@ -2427,6 +2427,17 @@ mod tests {
     }
 
     #[test]
+    fn three_presses_at_once_unlock_and_go_no_further() {
+        let mut t = setup("taps2", &[]);
+        let t0 = t.t0;
+        t.app.key(Key::Lock, t0);
+        for _ in 0..3 {
+            t.app.key(Key::Enter, t0);
+        }
+        assert_eq!(t.app.stack, vec![Screen::Home]);
+    }
+
+    #[test]
     fn three_quick_presses_of_one_key_unlock() {
         let mut t = setup("taps", &[]);
         let t0 = t.t0;
