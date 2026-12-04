@@ -91,8 +91,8 @@ pub fn terse(line: &str) -> Vec<String> {
     out
 }
 
-/// `IN-USE,SSID,SIGNAL,SECURITY` lines; hidden networks are left out, and each name is
-/// listed once, with its strongest signal.
+/// `IN-USE,SSID,SIGNAL,SECURITY` lines, given saved connections as (SSID, UUID); hidden
+/// networks are left out, and each name is listed once, with its strongest signal.
 pub fn parse_networks(list: &str, saved: &[(String, String)]) -> Vec<Network> {
     let mut v: Vec<Network> = Vec::new();
     for line in list.lines() {
@@ -103,7 +103,7 @@ pub fn parse_networks(list: &str, saved: &[(String, String)]) -> Vec<Network> {
             continue;
         }
         let n = Network {
-            saved: saved.iter().find(|(name, _)| *name == ssid).map(|(_, u)| u.clone()),
+            saved: saved.iter().find(|(s, _)| *s == ssid).map(|(_, u)| u.clone()),
             ssid,
             signal: signal.trim().parse().unwrap_or(0),
             secure: !matches!(security.trim(), "" | "--"),
@@ -122,14 +122,19 @@ pub fn parse_networks(list: &str, saved: &[(String, String)]) -> Vec<Network> {
     v
 }
 
-/// Saved Wi-Fi connections from `NAME,UUID,TYPE` lines, as (name, uuid).
-pub fn parse_saved(text: &str) -> Vec<(String, String)> {
+/// The UUIDs of saved Wi-Fi connections, from `NAME,UUID,TYPE` lines.
+pub fn parse_saved(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|l| match terse(l).as_slice() {
-            [name, uuid, kind] if kind == "802-11-wireless" => Some((name.clone(), uuid.clone())),
+            [_, uuid, kind] if kind == "802-11-wireless" => Some(uuid.clone()),
             _ => None,
         })
         .collect()
+}
+
+/// A single value from `nmcli -t -g`, escaped or not.
+pub fn value(text: &str) -> String {
+    text.lines().next().map(|l| terse(l).join(":")).unwrap_or_default()
 }
 
 /// The first Wi-Fi device in `DEVICE,TYPE,STATE` lines, with its state.
@@ -169,7 +174,10 @@ impl Backend for Nmcli {
         if !radio {
             return Ok(s);
         }
-        let saved = parse_saved(&self.run(&["-t", "-f", "NAME,UUID,TYPE", "connection", "show"], WAIT)?);
+        let saved: Vec<(String, String)> = parse_saved(&self.run(&["-t", "-f", "NAME,UUID,TYPE", "connection", "show"], WAIT)?)
+            .into_iter()
+            .filter_map(|u| Some((value(&self.run(&["-t", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", &u], WAIT).ok()?), u)))
+            .collect();
         let list = |rescan| self.run(&["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "ifname", &s.device, "--rescan", rescan], WAIT);
         let list = if scan { list("yes").or_else(|_| list("no"))? } else { list("auto")? };
         s.networks = parse_networks(&list, &saved);
@@ -211,8 +219,10 @@ mod tests {
 
     #[test]
     fn networks_merge_sort_and_know_saved_ones() {
-        let saved = parse_saved("home-ap:1111:802-11-wireless\nWired connection 1:2222:802-3-ethernet\nCafe\\: Free:3333:802-11-wireless\n");
-        assert_eq!(saved, [("home-ap".to_string(), "1111".to_string()), ("Cafe: Free".to_string(), "3333".to_string())]);
+        assert_eq!(parse_saved("preconfigured:1111:802-11-wireless\nWired connection 1:2222:802-3-ethernet\nCafe\\: x:3333:802-11-wireless\n"), ["1111", "3333"]);
+        assert_eq!(value("Cafe\\: Free\n"), "Cafe: Free");
+        assert_eq!(value("a:b\n"), "a:b");
+        let saved = [("home-ap".to_string(), "1111".to_string()), ("Cafe: Free".to_string(), "3333".to_string())];
         let list = " :Neighbour:80:WPA2\n:Cafe\\: Free:40:\n*:home-ap:65:WPA2 WPA3\n :home-ap:70:WPA2\n :::WPA2\n:Open:20:--\n";
         let n = parse_networks(list, &saved);
         let names: Vec<&str> = n.iter().map(|n| n.ssid.as_str()).collect();
@@ -229,7 +239,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let nm = Nmcli(Tool::fake("fake-nmcli", "PUPINUI_FAKE_NMCLI", &dir));
         let s = nm.read(false).unwrap();
-        assert!(s.radio && s.active().is_some_and(|n| n.ssid == "home-ap") && s.ip.as_deref() == Some("192.168.1.23"));
+        assert!(s.radio && s.ip.as_deref() == Some("192.168.1.23"));
+        assert!(s.active().is_some_and(|n| n.ssid == "home-ap" && n.saved.as_deref() == Some("7d3c1c52-0001")), "saved under another name: {s:?}");
         let cafe = s.networks.iter().find(|n| n.ssid == "Cafe: Free").unwrap().clone();
         nm.connect(&cafe, None).unwrap();
         let s = nm.read(true).unwrap();
