@@ -54,6 +54,7 @@ const FORGET_KEY: Key = Key::Char('\u{14}');
 const PROMPT_CHOICES: usize = 3;
 const PROMPT_DENY: usize = 2;
 const ICON: usize = 64;
+const WIFI_IDLE_RETRY: Duration = Duration::from_secs(60);
 const UNLOCK_TAPS: u8 = 3;
 const UNLOCK_TAPS_WITHIN: Duration = Duration::from_millis(1500);
 const POWER_ROWS: [&str; 3] = [text::LOCK, text::POWER_OFF, text::REBOOT];
@@ -203,6 +204,7 @@ pub struct App {
     leds: Option<PathBuf>,
     /// Wi-Fi was turned off because the screen stayed off; it comes back with the screen.
     wifi_idled: bool,
+    wifi_idle_retry: Option<Instant>,
     prefix: String,
     moving: Option<Vec<String>>,
     lines: HashMap<String, String>,
@@ -305,6 +307,7 @@ impl App {
             last_esc: None,
             leds: cfg.leds,
             wifi_idled: false,
+            wifi_idle_retry: None,
             prefix: String::new(),
             moving: None,
             lines: HashMap::new(),
@@ -841,7 +844,7 @@ impl App {
             if c.1 == Page::Bluetooth && self.blue_jobs.is_none() {
                 c.1 = Page::Missing(text::BLUETOOTH);
             }
-            if c.1 == Page::Ports && self.port_on(0).is_none() {
+            if c.1 == Page::Ports && (0..PORTS.len()).any(|i| self.port_on(i).is_none()) {
                 c.1 = Page::Missing(text::PORTS);
             }
         }
@@ -1010,6 +1013,7 @@ impl App {
             self.light_since = now;
             self.dirty = true;
         }
+        self.wifi_idle_retry = None;
         if l == Light::On && self.wifi_idled {
             self.wifi_idled = false;
             self.wlan_send(wifi::Act::Radio(true));
@@ -1018,8 +1022,8 @@ impl App {
 
     fn wifi_idle_at(&self) -> Option<Instant> {
         let on = matches!(self.wifi, Wifi::On | Wifi::Connected(_));
-        (self.light == Light::Off && self.settings.wifi_idle > 0 && on && !self.wifi_idled && self.wlan_jobs.is_some() && !self.upd.busy())
-            .then(|| self.light_since + Duration::from_secs(u64::from(self.settings.wifi_idle)))
+        (self.light == Light::Off && self.settings.wifi_idle > 0 && on && !self.wifi_idled && self.wlan_jobs.is_some())
+            .then(|| (self.light_since + Duration::from_secs(u64::from(self.settings.wifi_idle))).max(self.wifi_idle_retry.unwrap_or(self.light_since)))
     }
 
     fn reset(&mut self, now: Instant) {
@@ -1153,7 +1157,10 @@ impl App {
         }
         if self.wifi_idle_at().is_some_and(|t| now >= t) {
             self.wifi = self.probe.wifi();
-            if self.wifi_idle_at().is_some() {
+            self.upd_refresh(now);
+            if self.upd.busy() {
+                self.wifi_idle_retry = Some(now + WIFI_IDLE_RETRY);
+            } else if self.wifi_idle_at().is_some() {
                 self.wifi_idled = true;
                 self.wlan_send(wifi::Act::Radio(false));
             }
@@ -3162,6 +3169,27 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(fake.0.lock().unwrap().state.radio, on);
+    }
+
+    #[test]
+    fn wifi_stays_on_while_an_update_runs() {
+        let (mut t, fake) = with_wifi("wifiupd");
+        let upd = FakeUpdates::default();
+        upd.0.borrow_mut().0.state = updates::State::Installing;
+        t.app.updates = Some(Box::new(upd.clone()));
+        let t0 = t.t0;
+        t.app.stack = vec![Screen::Home];
+        t.app.settings.screen_off = 30;
+        t.app.settings.wifi_idle = 300;
+        t.probe.borrow_mut().wifi = Wifi::Connected("home-ap".into());
+        t.app.tick(t0 + Duration::from_secs(30));
+        t.app.tick(t0 + Duration::from_secs(40));
+        settle(&mut t, t0 + Duration::from_secs(340));
+        assert!(fake.0.lock().unwrap().state.radio);
+        assert_eq!(t.app.next_deadline(t0 + Duration::from_secs(340)), Some(t0 + Duration::from_secs(340) + WIFI_IDLE_RETRY));
+        upd.0.borrow_mut().0.state = updates::State::Installed;
+        settle(&mut t, t0 + Duration::from_secs(400));
+        radio_wait(&fake, false);
     }
 
     #[test]
