@@ -8,6 +8,9 @@ use std::time::Duration;
 const WAIT: Duration = Duration::from_secs(15);
 const CONNECT_WAIT: &str = "40";
 const CONNECT_LIMIT: Duration = Duration::from_secs(50);
+/// After turning Wi-Fi on, the device takes a few seconds before it lists networks.
+const RADIO_TRIES: usize = 5;
+const RADIO_STEP: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Network {
@@ -25,6 +28,8 @@ pub struct Network {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub radio: bool,
+    /// The device is up, past "unavailable".
+    pub ready: bool,
     pub device: String,
     pub ip: Option<String>,
     pub networks: Vec<Network>,
@@ -75,7 +80,17 @@ pub fn worker(b: Box<dyn Backend>, wake: Wake) -> Worker<Act, Reply> {
             Act::Connect(n, pw) => (Done::Connected(n.ssid.clone()), b.connect(n, pw.as_deref())),
             Act::Forget(n) => (Done::Forgot(n.ssid.clone()), n.saved.as_deref().map_or(Ok(()), |u| b.forget(u))),
         };
-        let state = b.read(matches!(act, Act::Scan | Act::Radio(true))).map_err(|e| e.to_string());
+        let mut state = b.read(matches!(act, Act::Scan | Act::Radio(true)));
+        if act == Act::Radio(true) && result.is_ok() {
+            for _ in 0..RADIO_TRIES {
+                if state.as_ref().is_ok_and(|s| s.ready && !s.networks.is_empty()) {
+                    break;
+                }
+                std::thread::sleep(RADIO_STEP);
+                state = b.read(true);
+            }
+        }
+        let state = state.map_err(|e| e.to_string());
         post(Reply { done, result: result.map_err(|e| e.to_string()), state });
     })
 }
@@ -184,7 +199,7 @@ impl Backend for Nmcli {
     fn read(&self, scan: bool) -> io::Result<State> {
         let radio = self.run(&["radio", "wifi"], WAIT)?.trim() == "enabled";
         let (device, dev_state) = self.device()?;
-        let mut s = State { radio, device, ..State::default() };
+        let mut s = State { radio, ready: dev_state != "unavailable", device, ..State::default() };
         if !radio {
             return Ok(s);
         }

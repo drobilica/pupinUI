@@ -2746,6 +2746,7 @@ mod tests {
         connects: Vec<(String, Option<String>)>,
         forgot: Vec<String>,
         scans: usize,
+        warmup: usize,
     }
 
     #[derive(Clone, Default)]
@@ -2755,10 +2756,14 @@ mod tests {
         fn read(&self, scan: bool) -> std::io::Result<wifi::State> {
             let mut s = self.0.lock().unwrap();
             s.scans += usize::from(scan);
+            s.warmup = s.warmup.saturating_sub(1);
+            s.state.ready = s.warmup == 0;
             Ok(s.state.clone())
         }
         fn set_radio(&self, on: bool) -> std::io::Result<()> {
-            self.0.lock().unwrap().state.radio = on;
+            let mut s = self.0.lock().unwrap();
+            s.state.radio = on;
+            s.warmup = if on { 2 } else { 0 };
             Ok(())
         }
         fn connect(&self, net: &wifi::Network, password: Option<&str>) -> std::io::Result<()> {
@@ -2795,6 +2800,7 @@ mod tests {
         let fake = FakeWifi::default();
         fake.0.lock().unwrap().state = wifi::State {
             radio: true,
+            ready: true,
             device: "wlan0".into(),
             ip: Some("192.168.1.23".into()),
             networks: vec![net("home-ap", 70, true, true, Some("u1")), net("Office", 55, true, false, Some("u2")), net("Neighbour", 82, true, false, None), net("Cafe: Free", 40, false, false, None)],
@@ -2919,6 +2925,11 @@ mod tests {
         let text = screen_text(&t.app);
         assert!(text.contains("Wi-Fi is off.") && !text.contains("Office"), "{text}");
         assert_eq!(t.app.top(), Screen::Page { page: Page::Wifi, sel: 0 });
+        let reads = fake.0.lock().unwrap().scans;
+        t.app.key(Key::Right, now);
+        settle(&mut t, now);
+        assert_eq!(fake.0.lock().unwrap().scans, reads + 2, "read again once the device is up");
+        assert!(t.app.wlan.as_ref().is_some_and(|s| s.ready) && screen_text(&t.app).contains("Office"));
     }
 
     #[test]
