@@ -424,10 +424,7 @@ impl App {
             (Ok(()), wifi::Done::Forgot(ssid)) => self.toast(text::forgot(ssid), false, now),
             _ => {}
         }
-        let page = match self.top() {
-            Screen::Page { page: Page::Wifi, sel } => Some(sel),
-            _ => None,
-        };
+        let page = self.page_sel(Page::Wifi);
         let picked = page.and_then(|sel| self.wlan_net(sel)).map(|n| n.ssid.clone());
         match r.state {
             Ok(s) => {
@@ -443,10 +440,24 @@ impl App {
         if let Some(sel) = page {
             let found = picked.and_then(|p| self.wlan.as_ref()?.networks.iter().position(|n| n.ssid == p)).map(|i| i + 1);
             let sel = found.unwrap_or(sel).min(self.wlan_rows().saturating_sub(1));
-            self.set_top(Screen::Page { page: Page::Wifi, sel });
+            self.set_page_sel(Page::Wifi, sel);
         }
         self.wifi = self.probe.wifi();
         self.dirty = true;
+    }
+
+    /// The selection on `page`, wherever it is in the stack.
+    fn page_sel(&self, page: Page) -> Option<usize> {
+        self.stack.iter().rev().find_map(|s| match *s {
+            Screen::Page { page: p, sel } if p == page => Some(sel),
+            _ => None,
+        })
+    }
+
+    fn set_page_sel(&mut self, page: Page, sel: usize) {
+        if let Some(s) = self.stack.iter_mut().rev().find(|s| matches!(s, Screen::Page { page: p, .. } if *p == page)) {
+            *s = Screen::Page { page, sel };
+        }
     }
 
     fn wlan_pick(&mut self, sel: usize, now: Instant) {
@@ -527,10 +538,7 @@ impl App {
             }
             return;
         };
-        let page = match self.top() {
-            Screen::Page { page: Page::Bluetooth, sel } => Some(sel),
-            _ => None,
-        };
+        let page = self.page_sel(Page::Bluetooth);
         let picked = page.and_then(|sel| self.blue_dev(sel)).map(|d| d.mac.clone());
         match (&result, done) {
             (Err(e), _) => self.toast(text::bt_failed(e), true, now),
@@ -556,7 +564,7 @@ impl App {
         if let Some(sel) = page {
             let found = picked.and_then(|m| self.blue_list().iter().position(|d| d.mac == m)).map(|i| i + 1);
             let sel = found.unwrap_or(sel).min(self.blue_rows().saturating_sub(1));
-            self.set_top(Screen::Page { page: Page::Bluetooth, sel });
+            self.set_page_sel(Page::Bluetooth, sel);
         }
         self.bt = self.probe.bt();
         self.dirty = true;
@@ -2853,6 +2861,20 @@ mod tests {
         t.app.key(Key::Char('6'), now);
         settle(&mut t, now);
         assert_eq!(fake.0.lock().unwrap().scans, 1, "6 scans on a network that is not saved");
+    }
+
+    #[test]
+    fn the_selection_follows_its_network_under_the_password_page() {
+        let (mut t, fake) = with_wifi("wifisel");
+        let now = t.t0;
+        select_network(&mut t, "Neighbour", now);
+        t.app.key(Key::Enter, now);
+        fake.0.lock().unwrap().state.networks.insert(0, net("New AP", 90, true, false, None));
+        t.app.wlan_send(wifi::Act::Read);
+        settle(&mut t, now);
+        t.app.key(Key::Esc, now);
+        let Screen::Page { page: Page::Wifi, sel } = t.app.top() else { panic!() };
+        assert_eq!(t.app.wlan_net(sel).map(|n| n.ssid.as_str()), Some("Neighbour"));
     }
 
     #[test]
