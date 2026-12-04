@@ -196,7 +196,7 @@ impl Backend for Bluetoothctl {
             typed_here |= i == 2;
             Some(["yes\n", "0000\n", "000000\n"][i].to_string())
         };
-        let paired = checked(self.0.talk(&["--timeout", PAIR_SECS, "pair", mac], LONG_WAIT, &mut answer));
+        let paired = checked(self.0.talk(&["--agent", "KeyboardDisplay", "--timeout", PAIR_SECS, "pair", mac], LONG_WAIT, &mut answer));
         if paired.is_err() && typed_here {
             return Err(io::Error::other(crate::text::BT_CODE_HERE));
         }

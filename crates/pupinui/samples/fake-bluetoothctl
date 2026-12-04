@@ -10,6 +10,7 @@ nearby() {
     printf '%s\n' "F4:93:9F:5D:E0:45|Earbuds Pro" "C8:2A:DD:10:77:3E|Travel Keyboard" "38:18:4C:0A:9B:21|Kitchen Speaker" "6C:5A:B0:01:02:03|TV Remote" "5A:11:02:B3:C4:D5|5A-11-02-B3-C4-D5"
 }
 name() { nearby | grep "^$1|" | cut -d'|' -f2; }
+[ "$1" = --agent ] && shift 2
 [ "$1" = --timeout ] && shift 2
 case "$1 $2" in
 "show ")
