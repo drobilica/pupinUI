@@ -1,6 +1,6 @@
 //! The CardputerZero keyboard (tca8418) through evdev. The kernel driver does the Fn and Sym
 //! layers itself: Fn+F/X/Z/C are arrows, Fn+H Help, Fn+U/I brightness, Fn+S/D volume, Fn+A
-//! mute, Fn+J SysRq (screenshot).
+//! mute, Fn+J SysRq (screenshot). A short Tab press is Tab, a held one locks.
 //! Derived from zerotag's input.rs, MIT, Copyright (c) 2026 sukoshi1507.
 
 use crate::key::Key;
@@ -31,6 +31,8 @@ pub struct Keyboard {
     devs: Vec<Dev>,
     grabbed: bool,
     shift: bool,
+    ctrl: bool,
+    alt: bool,
     held: Option<(u16, Key, Instant)>,
     repeat_at: Option<Instant>,
     tab: Option<Instant>,
@@ -105,7 +107,7 @@ impl Keyboard {
     }
 
     fn new() -> io::Result<Keyboard> {
-        Ok(Keyboard { epoll: epoll()?, devs: Vec::new(), grabbed: false, shift: false, held: None, repeat_at: None, tab: None })
+        Ok(Keyboard { epoll: epoll()?, devs: Vec::new(), grabbed: false, shift: false, ctrl: false, alt: false, held: None, repeat_at: None, tab: None })
     }
 
     fn add(&mut self, path: PathBuf) -> io::Result<()> {
@@ -178,6 +180,8 @@ impl Keyboard {
         self.repeat_at = None;
         self.tab = None;
         self.shift = false;
+        self.ctrl = false;
+        self.alt = false;
     }
 
     /// When a held key next repeats or a held Tab locks; the keyboard has no autorepeat of
@@ -240,13 +244,19 @@ impl Keyboard {
             return None;
         }
         if code == TAB {
+            let short = value == 0 && self.tab.is_some();
             if value != 2 {
                 self.tab = (value == 1).then_some(now);
             }
-            return None;
+            return short.then_some(Key::Tab);
         }
-        if code == 42 || code == 54 {
-            self.shift = value != 0;
+        match code {
+            42 | 54 => self.shift = value != 0,
+            29 | 97 => self.ctrl = value != 0,
+            56 | 100 => self.alt = value != 0,
+            _ => {}
+        }
+        if matches!(code, 42 | 54 | 29 | 97 | 56 | 100) {
             return None;
         }
         if value == 0 && self.held.is_some_and(|(c, _, _)| c == code) {
@@ -256,7 +266,11 @@ impl Keyboard {
         if value != 1 {
             return None;
         }
-        let k = map_key(code, self.shift);
+        let k = map_key(code, self.shift).map(|k| match k {
+            Key::Char(c) if self.ctrl => Key::Ctrl(c.to_ascii_lowercase()),
+            Key::Char(c) if self.alt => Key::Alt(c),
+            k => k,
+        });
         self.held = k.map(|k| (code, k, now));
         self.repeat_at = (k.is_some() && repeats(code)).then(|| now + REPEAT_DELAY);
         k
@@ -285,6 +299,8 @@ pub fn map_key(code: u16, shift: bool) -> Option<Key> {
         1 => Key::Esc,
         14 | 111 => Key::Back,
         28 | 96 => Key::Enter,
+        103 if shift => Key::PageUp,
+        108 if shift => Key::PageDown,
         103 => Key::Up,
         108 => Key::Down,
         105 => Key::Left,
@@ -369,6 +385,27 @@ mod tests {
         kb.event(1, TAB, 0, t0 + LOCK_HOLD * 3);
         kb.event(1, TAB, 1, t0 + LOCK_HOLD * 4);
         kb.event(1, TAB, 0, t0 + LOCK_HOLD * 4 + LOCK_HOLD / 2);
-        assert!(kb.read(t0 + LOCK_HOLD * 6).is_empty(), "a short press does nothing");
+        assert!(kb.read(t0 + LOCK_HOLD * 6).is_empty(), "a short press does not lock");
+        kb.event(1, TAB, 1, t0);
+        assert_eq!(kb.event(1, TAB, 0, t0 + LOCK_HOLD / 2), Some(Key::Tab), "a short press is Tab");
+        kb.event(1, TAB, 1, t0);
+        kb.read(t0 + LOCK_HOLD);
+        assert_eq!(kb.event(1, TAB, 0, t0 + LOCK_HOLD * 2), None, "no Tab after locking");
+    }
+
+    #[test]
+    fn modifiers() {
+        let mut kb = Keyboard::from_file(File::open("/dev/null").unwrap());
+        let t0 = Instant::now();
+        kb.event(1, 29, 1, t0);
+        assert_eq!(kb.event(1, 46, 1, t0), Some(Key::Ctrl('c')));
+        kb.event(1, 29, 0, t0);
+        kb.event(1, 56, 1, t0);
+        assert_eq!(kb.event(1, 48, 1, t0), Some(Key::Alt('b')));
+        kb.event(1, 56, 0, t0);
+        kb.event(1, 42, 1, t0);
+        assert_eq!(kb.event(1, 103, 1, t0), Some(Key::PageUp));
+        kb.event(1, 42, 0, t0);
+        assert_eq!(kb.event(1, 46, 1, t0), Some(Key::Char('c')));
     }
 }

@@ -1,5 +1,5 @@
 //! A desktop window standing in for the panel and keyboard (feature `sim`).
-//! Arrows, Enter, Esc, Backspace and letters type as on the device; F1 is Help; a click on
+//! Arrows, Enter, Esc, Backspace, Tab, Ctrl and letters type as on the device; F1 is Help; a click on
 //! the softkey bar presses the number key under it. F5/F6 brightness, F7/F8 volume, F9 mute
 //! and F12 screenshot stand in for the Fn-layer keys.
 
@@ -45,7 +45,17 @@ impl Window {
 
     pub fn keys(&mut self) -> Vec<Key> {
         let shift = self.win.is_key_down(K::LeftShift) || self.win.is_key_down(K::RightShift);
-        let mut keys: Vec<Key> = self.win.get_keys_pressed(KeyRepeat::Yes).into_iter().filter_map(|k| map(k, shift)).collect();
+        let ctrl = self.win.is_key_down(K::LeftCtrl) || self.win.is_key_down(K::RightCtrl);
+        let mut keys: Vec<Key> = self
+            .win
+            .get_keys_pressed(KeyRepeat::Yes)
+            .into_iter()
+            .filter_map(|k| map(k, shift))
+            .map(|k| match k {
+                Key::Char(c) if ctrl => Key::Ctrl(c.to_ascii_lowercase()),
+                k => k,
+            })
+            .collect();
         let down = self.win.get_mouse_down(MouseButton::Left);
         if down && !self.was_down
             && let Some((x, y)) = self.win.get_mouse_pos(MouseMode::Discard)
@@ -64,8 +74,11 @@ impl Window {
 
 fn map(k: K, shift: bool) -> Option<Key> {
     Some(match k {
+        K::Up if shift => Key::PageUp,
+        K::Down if shift => Key::PageDown,
         K::Up => Key::Up,
         K::Down => Key::Down,
+        K::Tab => Key::Tab,
         K::Left => Key::Left,
         K::Right => Key::Right,
         K::Enter | K::NumPadEnter => Key::Enter,
