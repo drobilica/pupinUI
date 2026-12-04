@@ -1,0 +1,35 @@
+#!/bin/sh
+# Stands in for PipeWire's wpctl in the simulator. State lives in $PUPINUI_FAKE_WPCTL.
+d="${PUPINUI_FAKE_WPCTL:-${TMPDIR:-/tmp}/pupinui-fake-wpctl-$(id -u)}"
+mkdir -p "$d"
+vol=$(cat "$d/vol" 2>/dev/null || echo 60)
+mute=$(cat "$d/mute" 2>/dev/null || echo 0)
+case $1 in
+get-volume)
+    m=""
+    [ "$mute" = 1 ] && m=" [MUTED]"
+    printf 'Volume: %d.%02d%s\n' $((vol / 100)) $((vol % 100)) "$m"
+    ;;
+set-volume)
+    [ "$2" = -l ] && shift 2
+    step=${3%%%*}
+    case $3 in
+    *+) vol=$((vol + step)) ;;
+    *-) vol=$((vol - step)) ;;
+    *) vol=$step ;;
+    esac
+    [ $vol -gt 100 ] && vol=100
+    [ $vol -lt 0 ] && vol=0
+    echo $vol > "$d/vol"
+    ;;
+set-mute)
+    echo $((1 - mute)) > "$d/mute"
+    ;;
+inspect)
+    printf 'id 52, type PipeWire:Interface:Node\n  * node.description = "Built-in Audio Speaker"\n  * node.name = "alsa_output.platform-speaker"\n'
+    ;;
+*)
+    echo "usage: fake-wpctl get-volume|set-volume|set-mute|inspect" >&2
+    exit 2
+    ;;
+esac

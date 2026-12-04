@@ -8,8 +8,8 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 
 > **Status:** phase A works on the device: the home screen (Grid and Carousel), Settings
 > (Display, Battery, Power, About, Developer with USB debugging), launching apps,
-> screen-off and low battery. Settings → Updates is done but not yet tried on the device.
-> Wi-Fi, Bluetooth, Sound and the Terminal say *coming*.
+> screen-off and low battery. Settings → Updates and Sound are done but not yet tried on
+> the device. Wi-Fi, Bluetooth and the Terminal say *coming*.
 
 ## Design
 
@@ -71,8 +71,8 @@ clock (updated once a minute, only while the screen is on) and the battery. Date
 | a-z on Home | jump to a name (Shift for F X Z C) |
 | Fn+H | key help |
 | Fn+U / Fn+I | brightness down / up |
-| Fn+S / Fn+D | volume down / up (not wired yet) |
-| Fn+A | mute (not wired yet) |
+| Fn+S / Fn+D | volume down / up |
+| Fn+A | mute |
 | Fn+J | screenshot to `~/Pictures/pupinui/` as PNG |
 
 The Fn shortcuts only work while pupinUI has the screen; a running app gets every key.
@@ -101,6 +101,18 @@ finish* when a new kernel waits for its trial boot, or *Restart home screen* whe
 pupinUI was installed; the restart ends the process and systemd starts the new version.
 Every reboot goes through `/usr/lib/pupinos/kernel-trial reboot` when it exists. The page
 says *coming* when the helper is missing; the simulator uses `samples/fake-updates`.
+
+## Sound
+
+*Settings → Sound* shows the output volume (← → in 5% steps, at most 100%), mute and the
+current output device. Fn+S, Fn+D and Fn+A work on every screen pupinUI draws and show the
+level in a toast. It all goes through PipeWire's `wpctl` (`get-volume`, `set-volume -l 1.0`,
+`set-mute`, `inspect` on `@DEFAULT_AUDIO_SINK@`) in the user's session; without `wpctl` the
+page says *not available*. `$PUPINUI_WPCTL` overrides the command; the simulator uses
+`samples/fake-wpctl`.
+
+Commands never run on the UI thread: each backend has one worker thread that runs its
+requests in order, each with a time limit, and wakes the main loop when it is done.
 
 ## USB debugging
 

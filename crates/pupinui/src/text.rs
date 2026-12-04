@@ -65,7 +65,6 @@ pub const OFFLINE: &str = "offline";
 
 pub const LOW_BATTERY_TITLE: &str = "Battery empty";
 pub const LOW_BATTERY_BODY: &str = "Plug in the charger to stay on.";
-pub const VOLUME_COMING: &str = "Volume: coming";
 
 pub const HELP_MOVE: &str = "move";
 pub const HELP_OPEN: &str = "open";
@@ -73,7 +72,7 @@ pub const HELP_TYPE: &str = "jump; F Z X C with Shift";
 pub const HELP_POWER: &str = "power menu";
 pub const HELP_BACK: &str = "back";
 pub const HELP_CHANGE: &str = "change value";
-pub const HELP_KEYS: &str = "this list";
+pub const HELP_VOLUME: &str = "volume, mute";
 pub const HELP_BRIGHT: &str = "brightness";
 pub const HELP_SHOT: &str = "screenshot";
 pub const HELP_REORDER: &str = "rearrange";
@@ -198,4 +197,32 @@ pub fn updates_count(n: usize) -> String {
 
 pub fn updates_new(n: usize) -> String {
     format!("{n} new")
+}
+
+pub const NO_ANSWER: &str = "no answer";
+pub const NO_OUTPUT: &str = "nothing read";
+pub const NOT_AVAILABLE: &str = "not available";
+pub const VOLUME: &str = "Volume";
+pub const MUTE: &str = "Mute";
+pub const OUTPUT: &str = "Output";
+pub const MUTED: &str = "Muted";
+pub const NO_SOUND: &str = "No sound output.";
+pub const READING: &str = "Reading…";
+pub const NOTE_SOUND: &str = "Fn+S/D volume, Fn+A mute.";
+pub const VOLUME_NA: &str = "Volume: not available";
+
+pub fn volume(pct: u8, muted: bool) -> String {
+    if muted { format!("Volume {pct}% (muted)") } else { format!("Volume {pct}%") }
+}
+
+pub fn sound_failed(e: &dyn std::fmt::Display) -> String {
+    format!("Sound: {e}")
+}
+
+pub fn not_available(name: &str) -> String {
+    format!("{name}: {NOT_AVAILABLE}")
+}
+
+pub fn tool_missing(tool: &str) -> String {
+    format!("{tool} is not installed.")
 }

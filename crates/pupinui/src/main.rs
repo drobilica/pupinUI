@@ -3,15 +3,18 @@
 mod adb;
 mod app;
 mod clock;
+mod cmd;
 mod ctl;
 #[cfg(target_os = "linux")]
 mod device;
 mod home;
+mod jobs;
 mod probes;
 mod registry;
 mod settings;
 #[cfg(feature = "sim")]
 mod sim;
+mod sound;
 mod status;
 mod text;
 mod updates;

@@ -28,9 +28,13 @@ pub fn run() -> Result<(), String> {
     let now = Instant::now();
     let helper = adb::Helper::find().unwrap_or_else(|| adb::Helper::at(samples_dir().with_file_name("fake-adb")));
     let updates = crate::updates::find().unwrap_or_else(|| adb::Helper::at(samples_dir().with_file_name("fake-updates")));
+    let sound = crate::cmd::Tool::from_env("PUPINUI_WPCTL").unwrap_or_else(|| crate::cmd::Tool::at(samples_dir().with_file_name("fake-wpctl")));
     let socket = std::env::var_os("PUPINUI_ADB_SOCKET").map_or_else(|| status::runtime_dir().join("adbd"), Into::into);
     let mut link = adb::Link::new(socket);
-    let config = Config { settings, settings_path: Some(settings_path), sources, dirs: Some(dirs.clone()), probe: Box::new(probe), adb: Some(Box::new(helper)), updates: Some(Box::new(updates)) };
+    let config = Config { settings, settings_path: Some(settings_path), sources, dirs: Some(dirs.clone()), probe: Box::new(probe), adb: Some(Box::new(helper)), updates: Some(Box::new(updates)),
+        sound: Some(Box::new(sound)),
+        wake: crate::jobs::no_wake(),
+    };
     let mut app = App::new(config, now);
     let mut bridge = if bridge_on {
         let port = std::env::var("PUPINUI_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(crate::BRIDGE_PORT);

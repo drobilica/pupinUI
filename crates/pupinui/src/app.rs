@@ -6,8 +6,10 @@ use crate::home::{self, Tile};
 use crate::probes::{About, Bt, Wifi};
 use crate::registry::{self, Source};
 use crate::settings::{self, Layout, Settings};
+use crate::sound::{self, Sound};
 use crate::status::{self, Change, Dirs};
 use crate::updates::{self, Updates};
+use crate::jobs::{Wake, Worker};
 use crate::{clock, text};
 use pupin_ui::font::fonts;
 use pupin_ui::gfx::{Canvas, W};
@@ -69,7 +71,10 @@ enum Page {
     Computers,
     Revoke(usize),
     Updates,
+    Sound,
     Coming(&'static str),
+    /// The tool behind the page is not installed.
+    Missing(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -198,6 +203,9 @@ pub struct App {
     updates: Option<Box<dyn Updates>>,
     upd: updates::Status,
     upd_poll: Option<Instant>,
+    sound: Option<Worker<sound::Ask, sound::Reply>>,
+    snd: Option<sound::State>,
+    snd_err: Option<String>,
     /// The home screen should end, so that systemd starts the newly installed version.
     pub restart: bool,
     adb_status: adb::Status,
@@ -226,6 +234,9 @@ pub struct Config {
     pub adb: Option<Box<dyn Adb>>,
     /// Settings → Updates, offered only with a helper.
     pub updates: Option<Box<dyn Updates>>,
+    pub sound: Option<Box<dyn Sound>>,
+    /// Wakes the main loop when a background command finishes.
+    pub wake: Wake,
 }
 
 fn builtin(png: &[u8]) -> Image {
@@ -267,6 +278,9 @@ impl App {
             updates: cfg.updates,
             upd: updates::Status::default(),
             upd_poll: None,
+            sound: cfg.sound.map(|s| sound::worker(s, cfg.wake.clone())),
+            snd: None,
+            snd_err: None,
             restart: false,
             adb_status: adb::Status::default(),
             computers: Vec::new(),
@@ -304,6 +318,46 @@ impl App {
                 self.set_top(Screen::Page { page: Page::Updates, sel: last });
             }
         }
+    }
+
+    fn sound_send(&mut self, act: sound::Act, toast: bool, now: Instant) {
+        match &mut self.sound {
+            Some(w) => w.send(sound::Ask { act, toast }),
+            None if toast => self.toast(text::VOLUME_NA, false, now),
+            None => {}
+        }
+    }
+
+    fn sound_reply(&mut self, r: sound::Reply, now: Instant) {
+        match r.state {
+            Ok(s) => {
+                if r.ask.toast {
+                    self.toast(text::volume(s.pct, s.muted), false, now);
+                }
+                self.snd = Some(s);
+                self.snd_err = None;
+            }
+            Err(e) => {
+                eprintln!("pupinui: sound: {e}");
+                if r.ask.act != sound::Act::Read {
+                    self.toast(text::sound_failed(&e), true, now);
+                }
+                self.snd_err = Some(e);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Answers from background commands.
+    fn take_jobs(&mut self, now: Instant) {
+        for r in self.sound.as_mut().map(Worker::take).unwrap_or_default() {
+            self.sound_reply(r, now);
+        }
+    }
+
+    #[cfg(test)]
+    fn jobs_busy(&self) -> bool {
+        self.sound.as_ref().is_some_and(Worker::busy)
     }
 
     fn upd_page_open(&self) -> bool {
@@ -506,6 +560,11 @@ impl App {
         {
             c.1 = Page::Updates;
         }
+        for c in v.iter_mut() {
+            if c.1 == Page::Sound && self.sound.is_none() {
+                c.1 = Page::Missing(text::SOUND);
+            }
+        }
         if self.adb.is_some() {
             v.insert(4, (text::DEVELOPER, Page::Developer));
         }
@@ -547,6 +606,7 @@ impl App {
             }
         }
         self.about = self.probe.about();
+        self.sound_send(sound::Act::Read, false, now);
         self.minute(now);
         self.dirty = true;
     }
@@ -739,6 +799,7 @@ impl App {
 
     /// Whatever fell due by `now`: toasts ending, dimming, the clock, the countdown.
     pub fn tick(&mut self, now: Instant) {
+        self.take_jobs(now);
         if self.toast.as_ref().is_some_and(|(_, _, until)| now >= *until) {
             self.toast = None;
             self.dirty = true;
@@ -873,7 +934,8 @@ impl App {
                 return;
             }
             Key::VolumeUp | Key::VolumeDown | Key::Mute => {
-                self.toast(text::VOLUME_COMING, false, now);
+                let act = if k == Key::Mute { sound::Act::Mute } else { sound::Act::Step(k == Key::VolumeUp) };
+                self.sound_send(act, true, now);
                 return;
             }
             Key::Screenshot => {
@@ -950,6 +1012,9 @@ impl App {
                         }
                         if page == Page::Updates {
                             self.upd_refresh(now);
+                        }
+                        if page == Page::Sound {
+                            self.sound_send(sound::Act::Read, false, now);
                         }
                     }
                     Key::Esc | Key::Left => self.pop(),
@@ -1053,6 +1118,7 @@ impl App {
             Page::Developer => 2,
             Page::Computers => self.computers.len(),
             Page::Updates => self.upd_actions().len(),
+            Page::Sound if self.snd.is_some() => 2,
             _ => 0,
         };
         match k {
@@ -1079,6 +1145,10 @@ impl App {
                     }
                 }
                 self.settings_dirty = true;
+            }
+            Page::Sound if matches!(k, Key::Left | Key::Right | Key::Enter) => {
+                let act = if sel == 0 { sound::Act::Step(k != Key::Left) } else { sound::Act::Mute };
+                self.sound_send(act, false, now);
             }
             Page::Developer if sel == 0 && matches!(k, Key::Left | Key::Right | Key::Enter) => self.adb_toggle(now),
             Page::Developer if matches!(k, Key::Enter | Key::Right) => {
@@ -1110,6 +1180,7 @@ impl App {
             Screen::Home => vec![soft(text::KEYS, Key::Help), soft(text::MOVE, MOVE_KEY), soft(text::OPEN, Key::Enter)],
             Screen::Settings { .. } => vec![BACK, soft(text::OPEN, Key::Enter)],
             Screen::Page { page: Page::Display, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
+            Screen::Page { page: Page::Sound, .. } if self.snd.is_some() => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::Power, sel } => vec![BACK, danger(if sel == 0 { text::POWER_OFF } else { text::REBOOT }, Key::Enter)],
             Screen::Page { page: Page::Developer, sel } => vec![BACK, soft(if sel == 0 { text::CHANGE } else { text::OPEN }, Key::Enter)],
             Screen::Page { page: Page::Updates, sel } => match self.upd_actions().get(sel).map(|a| a.2) {
@@ -1129,10 +1200,14 @@ impl App {
     fn help_keys(&self) -> Vec<(&'static str, &'static str)> {
         let mut keys = match self.top() {
             Screen::Home => vec![("←↑↓→", text::HELP_MOVE), ("ENT 7-8", text::HELP_OPEN), ("a-z", text::HELP_TYPE), ("6", text::HELP_REORDER), ("ESC", text::HELP_POWER)],
-            Screen::Page { page: Page::Display, .. } => vec![("↑↓", text::HELP_MOVE), ("← → 7-8", text::HELP_CHANGE), ("ESC 4-5", text::HELP_BACK)],
+            Screen::Page { page: Page::Display | Page::Sound, .. } => vec![("↑↓", text::HELP_MOVE), ("← → 7-8", text::HELP_CHANGE), ("ESC 4-5", text::HELP_BACK)],
             _ => vec![("↑↓", text::HELP_MOVE), ("ENT", text::HELP_OPEN), ("ESC 4-5", text::HELP_BACK)],
         };
-        keys.extend([("Fn+U Fn+I", text::HELP_BRIGHT), ("Fn+J", text::HELP_SHOT), ("Fn+H", text::HELP_KEYS)]);
+        keys.push(("Fn+U Fn+I", text::HELP_BRIGHT));
+        if self.sound.is_some() {
+            keys.push(("Fn+S/D Fn+A", text::HELP_VOLUME));
+        }
+        keys.push(("Fn+J", text::HELP_SHOT));
         keys
     }
 
@@ -1261,6 +1336,12 @@ impl App {
             Page::Developer if self.adb_on() => (text::ON.into(), Tone::Live),
             Page::Developer => (text::OFF.into(), Tone::Dim),
             Page::Coming(_) => (text::COMING.into(), Tone::Dim),
+            Page::Missing(_) => (text::NOT_AVAILABLE.into(), Tone::Dim),
+            Page::Sound => match &self.snd {
+                Some(s) if s.muted => (text::MUTED.into(), Tone::Live),
+                Some(s) => (format!("{}%", s.pct), Tone::Live),
+                None => (String::new(), Tone::Dim),
+            },
             Page::Updates if self.upd.busy() => ("…".into(), Tone::Live),
             Page::Updates if self.upd.reboot => (text::REBOOT.into(), Tone::Live),
             Page::Updates if self.upd.ui => (text::RESTART.into(), Tone::Live),
@@ -1391,7 +1472,19 @@ impl App {
                     ui::message(c, th, IN_Y, &title, &[&key, "", text::REVOKE_BODY[0], text::REVOKE_BODY[1]]);
                 }
             }
-            Page::Coming(what) => {
+            Page::Sound => match &self.snd {
+                None => ui::message(c, th, IN_Y, text::NO_SOUND, &[&ui::fit_chars(self.snd_err.as_deref().unwrap_or(text::READING), 38)]),
+                Some(s) => {
+                    let vol = format!("← {}% →", s.pct);
+                    let mute = format!("← {} →", if s.muted { text::ON } else { text::OFF });
+                    let rows = [Row { label: text::VOLUME, right: &vol, right_tone: Tone::Live }, Row { label: text::MUTE, right: &mute, right_tone: Tone::Live }];
+                    ui::list(c, th, IN_X, IN_Y, IN_W, rows.len(), &rows, sel);
+                    let out = ui::fit_chars(&s.output, 30);
+                    ui::fields(c, th, IN_Y + 3 * CELL_H, 8 * ui::CELL_W, &[(text::OUTPUT, &out)]);
+                    f.draw(c, IN_X, IN_Y + IN_H - CELL_H, text::NOTE_SOUND, th.dim);
+                }
+            },
+            Page::Coming(what) | Page::Missing(what) => {
                 let now = match what {
                     text::WIFI => Some(match &self.wifi {
                         Wifi::Connected(s) => text::wifi_connected(s),
@@ -1407,8 +1500,11 @@ impl App {
                     }),
                     _ => None,
                 };
-                let title = text::status_coming(what);
-                let body: Vec<&str> = now.as_deref().into_iter().chain([text::COMING_BODY]).collect();
+                let (title, why) = match page {
+                    Page::Missing(_) => (text::not_available(what), text::tool_missing(tool_for(what))),
+                    _ => (text::status_coming(what), text::COMING_BODY.into()),
+                };
+                let body: Vec<&str> = now.as_deref().into_iter().chain([why.as_str()]).collect();
                 ui::message(c, th, IN_Y, &title, &body);
             }
         }
@@ -1450,7 +1546,7 @@ const CATEGORIES: [(&str, Page); 8] = [
     (text::ABOUT, Page::About),
     (text::WIFI, Page::Coming(text::WIFI)),
     (text::BLUETOOTH, Page::Coming(text::BLUETOOTH)),
-    (text::SOUND, Page::Coming(text::SOUND)),
+    (text::SOUND, Page::Sound),
     (text::UPDATES, Page::Coming(text::UPDATES)),
 ];
 
@@ -1460,6 +1556,14 @@ const DISPLAY_OPTS: [(&str, &str); 4] = [
     (text::BRIGHTNESS, text::NOTE_BRIGHTNESS),
     (text::SCREEN_OFF, text::NOTE_SCREEN_OFF),
 ];
+
+fn tool_for(page: &str) -> &'static str {
+    match page {
+        text::SOUND => "wpctl",
+        text::WIFI => "nmcli",
+        _ => "bluetoothctl",
+    }
+}
 
 fn cycle(i: usize, n: usize, forward: bool) -> usize {
     match n {
@@ -1529,6 +1633,8 @@ mod tests {
             probe: Box::new(probe.clone()),
             adb,
             updates: None,
+            sound: None,
+            wake: crate::jobs::no_wake(),
         };
         T { app: App::new(cfg, t0), probe, root, t0 }
     }
@@ -1985,6 +2091,141 @@ mod tests {
         t.app.key(Key::Down, now);
         t.app.key(Key::Enter, now);
         assert!(t.app.restart);
+    }
+
+    fn settle(t: &mut T, now: Instant) {
+        let t0 = Instant::now();
+        while t.app.jobs_busy() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(1));
+            t.app.tick(now);
+        }
+        t.app.tick(now);
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeSound(std::sync::Arc<std::sync::Mutex<(sound::State, bool)>>);
+
+    impl Sound for FakeSound {
+        fn read(&self) -> std::io::Result<sound::State> {
+            Ok(self.0.lock().unwrap().0.clone())
+        }
+        fn step(&self, up: bool) -> std::io::Result<()> {
+            let mut s = self.0.lock().unwrap();
+            if s.1 {
+                return Err(std::io::Error::other("no PipeWire"));
+            }
+            s.0.pct = if up { (s.0.pct + 5).min(100) } else { s.0.pct.saturating_sub(5) };
+            Ok(())
+        }
+        fn toggle_mute(&self) -> std::io::Result<()> {
+            let mut s = self.0.lock().unwrap();
+            s.0.muted = !s.0.muted;
+            Ok(())
+        }
+    }
+
+    fn with_sound(tag: &str) -> (T, FakeSound) {
+        let mut t = setup(tag, &["A"]);
+        let fake = FakeSound::default();
+        fake.0.lock().unwrap().0 = sound::State { pct: 40, muted: false, output: "Built-in Audio Speaker".into() };
+        t.app.sound = Some(sound::worker(Box::new(fake.clone()), crate::jobs::no_wake()));
+        let now = t.t0;
+        t.app.sound_send(sound::Act::Read, false, now);
+        settle(&mut t, now);
+        (t, fake)
+    }
+
+    fn open_category(t: &mut T, page: Page, now: Instant) {
+        t.app.stack = vec![Screen::Home];
+        t.app.key(Key::Enter, now);
+        let i = t.app.categories().iter().position(|c| c.1 == page).expect("offered");
+        for _ in 0..i {
+            t.app.key(Key::Down, now);
+        }
+        t.app.key(Key::Enter, now);
+        settle(t, now);
+    }
+
+    #[test]
+    fn volume_keys_work_anywhere_and_toast_the_level() {
+        let (mut t, fake) = with_sound("volkeys");
+        let now = t.t0;
+        t.app.key(Key::VolumeUp, now);
+        assert_eq!(t.app.top(), Screen::Home);
+        settle(&mut t, now);
+        assert_eq!(fake.0.lock().unwrap().0.pct, 45);
+        assert!(screen_text(&t.app).contains("Volume 45%"), "{}", screen_text(&t.app));
+        t.app.key(Key::Enter, now);
+        t.app.key(Key::Mute, now);
+        settle(&mut t, now);
+        assert!(screen_text(&t.app).contains("Volume 45% (muted)"));
+        assert!(screen_text(&t.app).contains("Muted"), "the Settings list shows it");
+        fake.0.lock().unwrap().1 = true;
+        t.app.key(Key::VolumeDown, now);
+        settle(&mut t, now);
+        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("no PipeWire")));
+    }
+
+    #[test]
+    fn the_sound_page_changes_volume_and_mute() {
+        let (mut t, fake) = with_sound("soundpage");
+        let now = t.t0;
+        open_category(&mut t, Page::Sound, now);
+        let text = screen_text(&t.app);
+        assert!(text.contains("40%") && text.contains("Built-in Audio Speaker"), "{text}");
+        t.app.key(Key::Left, now);
+        settle(&mut t, now);
+        assert_eq!(fake.0.lock().unwrap().0.pct, 35);
+        assert!(t.app.toast.is_none(), "the page shows the level itself");
+        t.app.key(Key::Down, now);
+        t.app.key(Key::Char('8'), now);
+        settle(&mut t, now);
+        assert!(fake.0.lock().unwrap().0.muted);
+        assert!(screen_text(&t.app).contains("← On →"));
+    }
+
+    #[test]
+    fn without_wpctl_sound_says_not_available() {
+        let mut t = setup("nosound", &["A"]);
+        let now = t.t0;
+        t.app.key(Key::VolumeUp, now);
+        assert!(screen_text(&t.app).contains("Volume: not available"));
+        open_category(&mut t, Page::Missing(text::SOUND), now);
+        assert!(screen_text(&t.app).contains("wpctl is not installed"));
+    }
+
+    #[test]
+    fn help_lines_fit_the_screen() {
+        let (mut t, _) = with_sound("helpfit");
+        let pages = [Page::Display, Page::Sound, Page::Power, Page::Updates, Page::Developer, Page::Coming(text::TERMINAL)];
+        let screens: Vec<Screen> = [Screen::Home, Screen::Settings { sel: 0 }].into_iter().chain(pages.iter().map(|&page| Screen::Page { page, sel: 0 })).collect();
+        for s in screens {
+            t.app.stack = vec![Screen::Home, s];
+            let keys = t.app.help_keys();
+            assert!(keys.len() <= ui::LIST_ROWS, "{s:?}: {} lines", keys.len());
+            let key_w = keys.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0) + 1;
+            for (k, label) in &keys {
+                assert!(key_w + label.chars().count() <= 40, "{s:?}: {k} {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn sound_screens_fit_the_panel() {
+        let (mut t, fake) = with_sound("soundlayout");
+        fake.0.lock().unwrap().0.output = "A very long output device name that goes on and on".into();
+        t.app.sound_send(sound::Act::Read, false, t.t0);
+        let now = t.t0;
+        settle(&mut t, now);
+        for theme in 0..THEMES.len() {
+            t.app.settings.theme = theme;
+            for sel in 0..2 {
+                t.app.stack = vec![Screen::Home, Screen::Settings { sel: 0 }, Screen::Page { page: Page::Sound, sel }];
+                let mut c = Canvas::new();
+                t.app.draw(&mut c);
+                assert!(c.layout_problems().is_empty(), "{:?}\n{}", c.layout_problems(), t.app.text_dump(&c));
+            }
+        }
     }
 
     fn with_adb(tag: &str, on: bool) -> (T, FakeAdb) {

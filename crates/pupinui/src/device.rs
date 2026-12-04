@@ -177,6 +177,15 @@ pub fn run() -> io::Result<()> {
         }
     };
     let bridge_on = settings.bridge || std::env::var("PUPINUI_BRIDGE").is_ok_and(|v| v == "1");
+    // SAFETY: an eventfd that lives as long as the process: bridge and worker threads may still signal it.
+    let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    let wake: crate::jobs::Wake = std::sync::Arc::new(move || {
+        if wake_fd >= 0 {
+            let one = 1u64.to_ne_bytes();
+            // SAFETY: an 8-byte write to the process-long eventfd.
+            unsafe { libc::write(wake_fd, one.as_ptr().cast(), 8) };
+        }
+    });
     let now = Instant::now();
     let mut app = App::new(
         Config {
@@ -187,21 +196,16 @@ pub fn run() -> io::Result<()> {
             probe: Box::new(RealProbe),
             adb: adb::Helper::find().map(|h| Box::new(h) as Box<dyn adb::Adb>),
             updates: crate::updates::find().map(|h| Box::new(h) as Box<dyn crate::updates::Updates>),
+            sound: crate::sound::find().map(|t| Box::new(t) as Box<dyn crate::sound::Sound>),
+            wake: wake.clone(),
         },
         now,
     );
     let timer = Timer::new()?;
     let uevents = uevent_socket().map_err(|e| eprintln!("pupinui: uevents: {e}")).ok();
-    // SAFETY: an eventfd that lives as long as the process: bridge threads may still signal it.
-    let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
     let mut bridge = None;
     if bridge_on && wake_fd >= 0 {
-        let wake = move || {
-            let one = 1u64.to_ne_bytes();
-            // SAFETY: an 8-byte write to the process-long eventfd.
-            unsafe { libc::write(wake_fd, one.as_ptr().cast(), 8) };
-        };
-        match pupin_ui::bridge::token(&cfg).and_then(|t| pupin_ui::bridge::Server::start(("127.0.0.1", crate::BRIDGE_PORT), crate::BRIDGE_MAGIC, t, wake)) {
+        match pupin_ui::bridge::token(&cfg).and_then(|t| pupin_ui::bridge::Server::start(("127.0.0.1", crate::BRIDGE_PORT), crate::BRIDGE_MAGIC, t, move || wake())) {
             Ok(s) => bridge = Some(s),
             Err(e) => eprintln!("pupinui: bridge: {e}"),
         }
