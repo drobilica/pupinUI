@@ -1124,7 +1124,7 @@ impl App {
         }
         match self.light {
             Light::On => {
-                if self.settings.screen_off > 0 && !self.counting() {
+                if self.settings.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest {
                     d.push(self.last_activity + Duration::from_secs(u64::from(self.settings.screen_off)));
                 }
                 d.push(self.minute_at);
@@ -1167,7 +1167,7 @@ impl App {
             self.power_failed(&text::POWER_NO_ANSWER, now);
         }
         match self.light {
-            Light::On if self.settings.screen_off > 0 && !self.counting() && now >= self.last_activity + Duration::from_secs(u64::from(self.settings.screen_off)) => {
+            Light::On if self.settings.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest && now >= self.last_activity + Duration::from_secs(u64::from(self.settings.screen_off)) => {
                 self.set_light(Light::Dim, now);
                 self.save_settings();
             }
@@ -3769,6 +3769,14 @@ mod tests {
         assert!(screen_text(&t.app).contains("Keys 0/46"), "{}", screen_text(&t.app));
         t.app.scan(0x42, now);
         assert!(screen_text(&t.app).contains("Keys 1/46"), "{}", screen_text(&t.app));
+        t.app.scan(0x49, now);
+        t.app.key(Key::Tab, now);
+        assert!(screen_text(&t.app).contains("Keys 2/46"), "Tab: {}", screen_text(&t.app));
+        t.app.settings.screen_off = 15;
+        t.app.tick(now + Duration::from_secs(600));
+        assert_eq!(t.app.light, Light::On, "the screen stays on while the self-test is open");
+        t.app.scan(0x10, now + Duration::from_secs(600));
+        assert!(screen_text(&t.app).contains("Keys 3/46"));
     }
 
     #[test]
