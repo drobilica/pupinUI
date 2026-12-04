@@ -433,7 +433,9 @@ impl App {
             }
             Err(e) => {
                 eprintln!("pupinui: wifi: {e}");
-                self.wlan = None;
+                if self.wlan.is_some() && r.result.is_ok() {
+                    self.toast(text::wifi_failed(&e), true, now);
+                }
                 self.wlan_err = Some(e);
             }
         }
@@ -557,7 +559,9 @@ impl App {
             }
             Err(e) => {
                 eprintln!("pupinui: bluetooth: {e}");
-                self.blue = None;
+                if self.blue.is_some() && result.is_ok() {
+                    self.toast(text::bt_failed(&e), true, now);
+                }
                 self.blue_err = Some(e);
             }
         }
@@ -1413,6 +1417,7 @@ impl App {
         };
         match k {
             Key::Esc => return self.pop(),
+            _ if rows == 0 && matches!(page, Page::Sound | Page::Wifi | Page::Bluetooth) => return,
             Key::Left if rows == 0 || page == Page::Power || page == Page::Computers => return self.pop(),
             Key::Enter if rows == 0 => return self.pop(),
             Key::Up | Key::Down if rows > 0 => return self.set_top(Screen::Page { page, sel: cycle(sel, rows, k == Key::Down) }),
@@ -1839,7 +1844,7 @@ impl App {
                 }
             }
             Page::Sound => match &self.snd {
-                None => ui::message(c, th, IN_Y, text::NO_SOUND, &[&ui::fit_chars(self.snd_err.as_deref().unwrap_or(text::READING), 38)]),
+                None => self.draw_loading(c, th, text::NO_SOUND, self.snd_err.as_deref()),
                 Some(s) => {
                     let vol = format!("← {}% →", s.pct);
                     let mute = format!("← {} →", if s.muted { text::ON } else { text::OFF });
@@ -1919,9 +1924,17 @@ impl App {
         ui::list_window(c, th, IN_X, IN_Y + 2 * CELL_H, IN_W, visible, &rows[scroll.min(rows.len())..], at, rows.len(), scroll);
     }
 
+    /// "Reading…" until the first answer; after a failure, what went wrong.
+    fn draw_loading(&self, c: &mut Canvas, th: &Theme, title: &str, err: Option<&str>) {
+        match err {
+            Some(e) => ui::message(c, th, IN_Y, title, &[&ui::fit_chars(e, 38)]),
+            None => _ = fonts().s.draw(c, IN_X, IN_Y, text::READING, th.dim),
+        }
+    }
+
     fn draw_wifi(&self, c: &mut Canvas, th: &Theme, sel: usize) {
         let Some(s) = &self.wlan else {
-            return ui::message(c, th, IN_Y, text::NO_WIFI, &[&ui::fit_chars(self.wlan_err.as_deref().unwrap_or(text::READING), 38)]);
+            return self.draw_loading(c, th, text::NO_WIFI, self.wlan_err.as_deref());
         };
         let (line, col) = match (&self.wlan_doing, s.active()) {
             (Some(d), _) => (d.clone(), th.live),
@@ -1946,7 +1959,7 @@ impl App {
 
     fn draw_bluetooth(&self, c: &mut Canvas, th: &Theme, sel: usize) {
         let Some(s) = &self.blue else {
-            return ui::message(c, th, IN_Y, text::NO_BLUETOOTH, &[&ui::fit_chars(self.blue_err.as_deref().unwrap_or(text::READING), 38)]);
+            return self.draw_loading(c, th, text::NO_BLUETOOTH, self.blue_err.as_deref());
         };
         let connected = s.devices.iter().filter(|d| d.connected).count();
         let (line, col) = match (&self.blue_passkey, &self.blue_doing) {
@@ -2747,6 +2760,7 @@ mod tests {
         forgot: Vec<String>,
         scans: usize,
         warmup: usize,
+        fail_read: bool,
     }
 
     #[derive(Clone, Default)]
@@ -2755,6 +2769,9 @@ mod tests {
     impl wifi::Backend for FakeWifi {
         fn read(&self, scan: bool) -> std::io::Result<wifi::State> {
             let mut s = self.0.lock().unwrap();
+            if s.fail_read {
+                return Err(std::io::Error::other("Error: NetworkManager is not running."));
+            }
             s.scans += usize::from(scan);
             s.warmup = s.warmup.saturating_sub(1);
             s.state.ready = s.warmup == 0;
@@ -2881,6 +2898,26 @@ mod tests {
         t.app.key(Key::Esc, now);
         let Screen::Page { page: Page::Wifi, sel } = t.app.top() else { panic!() };
         assert_eq!(t.app.wlan_net(sel).map(|n| n.ssid.as_str()), Some("Neighbour"));
+    }
+
+    #[test]
+    fn a_loading_page_stays_and_a_failed_read_keeps_the_list() {
+        let (mut t, fake) = with_wifi("wifiload");
+        let now = t.t0;
+        let wlan = t.app.wlan.take();
+        let text = screen_text(&t.app);
+        assert!(text.contains("Reading") && !text.contains("No Wi-Fi"), "{text}");
+        for k in [Key::Enter, Key::Left] {
+            t.app.key(k, now);
+            assert_eq!(t.app.top(), Screen::Page { page: Page::Wifi, sel: 0 }, "{k:?}");
+        }
+        t.app.wlan = wlan;
+        fake.0.lock().unwrap().fail_read = true;
+        select_network(&mut t, "Office", now);
+        t.app.key(Key::Enter, now);
+        settle(&mut t, now);
+        let text = screen_text(&t.app);
+        assert!(text.contains("Office") && text.contains("! Wi-Fi: Error: NetworkManager"), "{text}");
     }
 
     #[test]
