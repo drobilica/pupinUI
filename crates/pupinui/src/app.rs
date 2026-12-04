@@ -453,6 +453,8 @@ impl App {
         let Some(n) = self.wlan_net(sel).cloned() else { return };
         if n.active {
             self.toast(text::wifi_connected(&n.ssid), false, now);
+        } else if n.enterprise && n.saved.is_none() {
+            self.toast(text::ENTERPRISE_NA, true, now);
         } else if n.saved.is_some() || !n.secure {
             self.wlan_send(wifi::Act::Connect(n, None));
         } else {
@@ -471,7 +473,10 @@ impl App {
                 self.pop();
             }
             Key::Back => _ = self.password.pop(),
-            Key::Enter if self.password.chars().count() < 8 => self.toast(text::PASSWORD_SHORT, true, now),
+            Key::Enter if !wifi::password_ok(&self.password, self.wlan_target.as_ref().is_some_and(|n| n.wep)) => {
+                let wep = self.wlan_target.as_ref().is_some_and(|n| n.wep);
+                self.toast(if wep { text::PASSWORD_WEP } else { text::PASSWORD_WPA }, true, now);
+            }
             Key::Enter => {
                 let pw = std::mem::take(&mut self.password);
                 self.pop();
@@ -479,7 +484,7 @@ impl App {
                     self.wlan_send(wifi::Act::Connect(n, Some(pw)));
                 }
             }
-            Key::Char(c) if !c.is_control() && self.password.chars().count() < 63 => self.password.push(c),
+            Key::Char(c) if !c.is_control() && self.password.chars().count() < 64 => self.password.push(c),
             _ => {}
         }
     }
@@ -1495,6 +1500,7 @@ impl App {
                 _ => match self.wlan_net(sel) {
                     Some(n) if n.active => vec![BACK, danger(text::FORGET, FORGET_KEY), soft(text::SCAN, SCAN_KEY)],
                     Some(n) if n.saved.is_some() => vec![BACK, danger(text::FORGET, FORGET_KEY), soft(text::CONNECT, Key::Enter)],
+                    Some(n) if n.enterprise => vec![BACK, soft(text::SCAN, SCAN_KEY)],
                     Some(_) => vec![BACK, soft(text::SCAN, SCAN_KEY), soft(text::CONNECT, Key::Enter)],
                     None => vec![BACK],
                 },
@@ -1849,7 +1855,8 @@ impl App {
                 let shown: String = typed[typed.len().saturating_sub(36)..].iter().chain(['_'].iter()).collect();
                 let s = ui::select_box(c, th, IN_X, IN_Y + 2 * CELL_H, IN_W, CELL_H, true, false);
                 f.draw(c, IN_X + 4, IN_Y + 2 * CELL_H, &shown, s.fg);
-                for (i, line) in text::PASSWORD_HINT.iter().enumerate() {
+                let rule = if self.wlan_target.as_ref().is_some_and(|n| n.wep) { text::PASSWORD_WEP } else { text::PASSWORD_WPA };
+                for (i, line) in [text::PASSWORD_HINT, rule].iter().enumerate() {
                     f.draw(c, IN_X, IN_Y + (4 + i as i32) * CELL_H, line, th.dim);
                 }
             }
@@ -1921,6 +1928,7 @@ impl App {
                 n if n.active => text::CONNECTED.into(),
                 n if n.saved.is_some() => format!("Saved {}%", n.signal),
                 n if !n.secure => format!("Open {}%", n.signal),
+                n if n.enterprise => format!("{} {}%", text::ENTERPRISE, n.signal),
                 n => format!("{}%", n.signal),
             })
             .collect();
@@ -2771,7 +2779,7 @@ mod tests {
     }
 
     fn net(ssid: &str, signal: u8, secure: bool, active: bool, saved: Option<&str>) -> wifi::Network {
-        wifi::Network { ssid: ssid.into(), signal, secure, active, saved: saved.map(str::to_string) }
+        wifi::Network { ssid: ssid.into(), signal, secure, active, saved: saved.map(str::to_string), ..Default::default() }
     }
 
     fn with_wifi(tag: &str) -> (T, FakeWifi) {
@@ -2809,7 +2817,7 @@ mod tests {
         }
         t.app.key(Key::Back, now);
         t.app.key(Key::Enter, now);
-        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("8 characters")), "too short");
+        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("8 to 63")), "too short");
         t.app.key(Key::Char('X'), now);
         t.app.key(Key::Char('!'), now);
         assert!(screen_text(&t.app).contains("fxzc456X!_"), "{}", screen_text(&t.app));
@@ -2845,6 +2853,29 @@ mod tests {
         t.app.key(Key::Char('6'), now);
         settle(&mut t, now);
         assert_eq!(fake.0.lock().unwrap().scans, 1, "6 scans on a network that is not saved");
+    }
+
+    #[test]
+    fn enterprise_networks_are_not_offered_and_wep_takes_short_keys() {
+        let (mut t, fake) = with_wifi("wifient");
+        let now = t.t0;
+        fake.0.lock().unwrap().state.networks.extend([wifi::Network { enterprise: true, ..net("Corp", 60, true, false, None) }, wifi::Network { wep: true, ..net("Old", 50, true, false, None) }]);
+        t.app.wlan_send(wifi::Act::Read);
+        settle(&mut t, now);
+        select_network(&mut t, "Corp", now);
+        assert!(screen_text(&t.app).contains("802.1X 60%"));
+        t.app.key(Key::Enter, now);
+        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("802.1X")));
+        assert_eq!(t.app.top(), Screen::Page { page: Page::Wifi, sel: 5 });
+        select_network(&mut t, "Old", now);
+        t.app.key(Key::Enter, now);
+        assert!(screen_text(&t.app).contains("5 or 13 characters"));
+        for c in "abcde".chars() {
+            t.app.key(Key::Char(c), now);
+        }
+        t.app.key(Key::Enter, now);
+        settle(&mut t, now);
+        assert_eq!(fake.0.lock().unwrap().connects, [("Old".to_string(), Some("abcde".to_string()))]);
     }
 
     #[test]

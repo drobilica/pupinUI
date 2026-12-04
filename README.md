@@ -121,7 +121,8 @@ requests in order, each with a time limit, and wakes the main loop when it is do
 *Settings → Wi-Fi* turns Wi-Fi on and off, shows the current network with its signal and
 address, and lists the networks nearby (*Scan*, key 6, looks again). Enter connects: saved
 and open networks at once, others after typing the password (every key types, numbers too;
-Esc cancels). *Forget* deletes a saved network after a confirmation. It runs `nmcli -t`
+Esc cancels; the password goes to `nmcli --ask` on stdin). 802.1X networks are not
+supported yet. *Forget* deletes a saved network after a confirmation. It runs `nmcli -t`
 (`radio wifi`, `device`, `device wifi list`, `connection show`, `device wifi connect`,
 `connection up`, `connection delete`) as the user, so polkit must allow it the
 NetworkManager actions. Without `nmcli` the page says *not available*. `$PUPINUI_NMCLI` overrides

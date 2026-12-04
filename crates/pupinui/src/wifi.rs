@@ -14,6 +14,9 @@ pub struct Network {
     pub ssid: String,
     pub signal: u8,
     pub secure: bool,
+    pub wep: bool,
+    /// 802.1X: needs more than a password.
+    pub enterprise: bool,
     pub active: bool,
     /// The saved connection's UUID.
     pub saved: Option<String>,
@@ -107,6 +110,8 @@ pub fn parse_networks(list: &str, saved: &[(String, String)]) -> Vec<Network> {
             ssid,
             signal: signal.trim().parse().unwrap_or(0),
             secure: !matches!(security.trim(), "" | "--"),
+            wep: security.contains("WEP"),
+            enterprise: security.contains("802.1X"),
             active: used.trim() == "*",
         };
         match v.iter_mut().find(|o| o.ssid == n.ssid) {
@@ -114,12 +119,21 @@ pub fn parse_networks(list: &str, saved: &[(String, String)]) -> Vec<Network> {
                 o.active |= n.active;
                 o.signal = o.signal.max(n.signal);
                 o.secure |= n.secure;
+                o.wep |= n.wep;
+                o.enterprise |= n.enterprise;
             }
             None => v.push(n),
         }
     }
     v.sort_by_key(|n| (!n.active, n.saved.is_none(), std::cmp::Reverse(n.signal)));
     v
+}
+
+/// WPA takes 8 to 63 characters or 64 hex digits; WEP 5 or 13 characters, or 10 or 26 hex digits.
+pub fn password_ok(pw: &str, wep: bool) -> bool {
+    let n = pw.chars().count();
+    let hex = pw.chars().all(|c| c.is_ascii_hexdigit());
+    if wep { matches!(n, 5 | 13) || (hex && matches!(n, 10 | 26)) } else { (8..=63).contains(&n) || (hex && n == 64) }
 }
 
 /// The UUIDs of saved Wi-Fi connections, from `NAME,UUID,TYPE` lines.
@@ -192,15 +206,11 @@ impl Backend for Nmcli {
     }
     fn connect(&self, net: &Network, password: Option<&str>) -> io::Result<()> {
         let (dev, _) = self.device()?;
-        let mut args = vec!["-w", CONNECT_WAIT];
         match (&net.saved, password) {
-            (Some(uuid), None) => args.extend(["connection", "up", "uuid", uuid.as_str(), "ifname", &dev]),
-            _ => {
-                args.extend(["device", "wifi", "connect", net.ssid.as_str(), "ifname", &dev]);
-                args.extend(password.map(|p| ["password", p]).into_iter().flatten());
-            }
+            (Some(uuid), None) => self.change(&["-w", CONNECT_WAIT, "connection", "up", "uuid", uuid, "ifname", &dev], CONNECT_LIMIT),
+            (_, None) => self.change(&["-w", CONNECT_WAIT, "device", "wifi", "connect", &net.ssid, "ifname", &dev], CONNECT_LIMIT),
+            (_, Some(pw)) => self.0.feed(&["--ask", "-w", CONNECT_WAIT, "device", "wifi", "connect", &net.ssid, "ifname", &dev], CONNECT_LIMIT, &format!("{pw}\n")).map(drop),
         }
-        self.change(&args, CONNECT_LIMIT)
     }
     fn forget(&self, uuid: &str) -> io::Result<()> {
         self.change(&["connection", "delete", "uuid", uuid], WAIT)
@@ -229,6 +239,11 @@ mod tests {
         assert_eq!(names, ["home-ap", "Cafe: Free", "Neighbour", "Open"]);
         assert!(n[0].active && n[0].signal == 70 && n[0].saved.as_deref() == Some("1111"));
         assert!(!n[1].secure && n[2].secure && !n[3].secure);
+        let n = parse_networks(":Corp:60:WPA2 802.1X\n:Old:50:WEP\n", &[]);
+        assert!(n[0].enterprise && !n[0].wep && n[1].wep && !n[1].enterprise);
+        assert!(password_ok("12345678", false) && !password_ok("1234567", false) && !password_ok(&"x".repeat(64), false));
+        assert!(password_ok(&"ab".repeat(32), false) && !password_ok(&"ab".repeat(33), false));
+        assert!(password_ok("abcde", true) && password_ok("0123456789", true) && !password_ok("abcdef", true));
         assert_eq!(parse_device("eth0:ethernet:connected\nwlan0:wifi:disconnected\n"), Some(("wlan0".into(), "disconnected".into())));
         assert_eq!(parse_device("eth0:ethernet:connected\n"), None);
     }
@@ -247,6 +262,10 @@ mod tests {
         assert_eq!(s.active().map(|n| n.ssid.as_str()), Some("Cafe: Free"));
         let office = s.networks.iter().find(|n| n.ssid == "Office").unwrap().clone();
         assert!(nm.connect(&office, Some("wrongpass")).is_err());
+        nm.connect(&office, Some("right-one")).unwrap();
+        assert_eq!(nm.read(false).unwrap().active().map(|n| n.ssid.as_str()), Some("Office"));
+        nm.connect(&cafe, None).unwrap();
+        let s = nm.read(false).unwrap();
         let saved = s.active().unwrap().saved.clone().unwrap();
         nm.forget(&saved).unwrap();
         let s = nm.read(false).unwrap();

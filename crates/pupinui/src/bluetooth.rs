@@ -189,7 +189,7 @@ impl Backend for Bluetoothctl {
                 "yes\n".to_string()
             })
         };
-        checked(self.0.talk(&["--timeout", PAIR_SECS, "pair", mac], LONG_WAIT, Some(&mut answer)))?;
+        checked(self.0.talk(&["--timeout", PAIR_SECS, "pair", mac], LONG_WAIT, &mut answer))?;
         self.run(&["trust", mac])?;
         self.connect(mac)
     }

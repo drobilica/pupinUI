@@ -15,7 +15,7 @@ networks() {
 security() { networks | while IFS='|' read -r s _ sec; do [ "$s" = "$1" ] && echo "$sec"; done; }
 while :; do
     case $1 in
-    -t) shift ;;
+    -t | --ask) shift ;;
     -f | -w) shift 2 ;;
     -g) get=$2; shift 2 ;;
     *) break ;;
@@ -45,8 +45,9 @@ case "$1 $2" in
     connect)
         sleep 1
         if [ -n "$(security "$4")" ] && ! grep -q "|$4\$" "$d/saved"; then
-            [ "$6 $7" = "password wrongpass" ] && { echo "Error: Connection activation failed: Secrets were required, but not provided." >&2; exit 4; }
-            [ "$6" = password ] || { echo "Error: Connection activation failed: Secrets were required, but not provided." >&2; exit 4; }
+            printf 'Password: '
+            read -r pw
+            case $pw in "" | wrongpass) echo "Error: Connection activation failed: Secrets were required, but not provided." >&2; exit 4 ;; esac
         fi
         grep -q "|$4\$" "$d/saved" || echo "7d3c1c52-$(date +%N)|$4|$4" >> "$d/saved"
         echo "$4" > "$d/active"

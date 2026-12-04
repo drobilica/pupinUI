@@ -50,14 +50,23 @@ impl Tool {
     }
 
     pub fn run(&self, args: &[&str], wait: Duration) -> io::Result<String> {
-        self.talk(args, wait, None)
+        self.exec(args, wait, None, None)
+    }
+
+    /// Runs the tool with `input` on its stdin, which then ends.
+    pub fn feed(&self, args: &[&str], wait: Duration, input: &str) -> io::Result<String> {
+        self.exec(args, wait, Some(input), None)
+    }
+
+    pub fn talk(&self, args: &[&str], wait: Duration, answer: Answer) -> io::Result<String> {
+        self.exec(args, wait, None, Some(answer))
     }
 
     /// Output comes back without terminal escapes; a failure carries the tool's first error line.
-    pub fn talk(&self, args: &[&str], wait: Duration, mut answer: Option<Answer>) -> io::Result<String> {
+    fn exec(&self, args: &[&str], wait: Duration, input: Option<&str>, mut answer: Option<Answer>) -> io::Result<String> {
         let mut c = Command::new(&self.argv[0]);
         c.args(&self.argv[1..]).args(args).env("LC_ALL", "C").stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-        c.stdin(if answer.is_some() { Stdio::piped() } else { Stdio::null() });
+        c.stdin(if answer.is_some() || input.is_some() { Stdio::piped() } else { Stdio::null() });
         crate::registry::reset_signals(&mut c);
         let mut child = c.spawn()?;
         let pid = child.id() as i32;
@@ -81,6 +90,12 @@ impl Tool {
             s
         });
         let mut stdin = child.stdin.take();
+        if let (Some(text), Some(s)) = (input, stdin.as_mut()) {
+            let _ = s.write_all(text.as_bytes());
+        }
+        if answer.is_none() {
+            stdin = None;
+        }
         let mut raw = Vec::new();
         if let Some(mut out) = child.stdout.take() {
             let mut buf = [0u8; 4096];
@@ -183,7 +198,8 @@ mod tests {
                 "yes\n".to_string()
             })
         };
-        let out = sh.talk(&["-c", "printf 'Confirm (yes/no): '; read a; echo \"got $a\""], Duration::from_secs(5), Some(&mut f)).unwrap();
+        let out = sh.talk(&["-c", "printf 'Confirm (yes/no): '; read a; echo \"got $a\""], Duration::from_secs(5), &mut f).unwrap();
+        assert_eq!(sh.feed(&["-c", "read a; echo \"got $a\""], Duration::from_secs(5), "secret\n").unwrap(), "got secret\n");
         assert!(out.ends_with("got yes\n"), "{out}");
     }
 }
