@@ -105,19 +105,20 @@ fn uevent_socket() -> io::Result<OwnedFd> {
     }
 }
 
-/// Whether any waiting uevent is about a power supply. Every uevent wakes the loop (a socket
-/// filter cannot find SUBSYSTEM= at its varying offset), but the others are dropped here
-/// without a redraw.
-fn power_uevents(fd: &OwnedFd) -> bool {
-    let mut any = false;
+/// Whether any waiting uevent is about a power supply, and whether any is about an input
+/// device. Every uevent wakes the loop (a socket filter cannot find SUBSYSTEM= at its varying
+/// offset), but the others are dropped here without a redraw.
+fn uevents_about(fd: &OwnedFd) -> (bool, bool) {
+    let (mut any, mut input) = (false, false);
     let mut buf = [0u8; 4096];
     loop {
         // SAFETY: reading one datagram into our buffer.
         let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
         if n <= 0 {
-            return any;
+            return (any, input);
         }
         any |= buf[..n as usize].split(|&b| b == 0).any(|f| f == b"SUBSYSTEM=power_supply");
+        input |= buf[..n as usize].split(|&b| b == 0).any(|f| f == b"SUBSYSTEM=input");
     }
 }
 
@@ -263,6 +264,7 @@ pub fn run() -> io::Result<()> {
             drop(watcher.take());
             app.app_started();
             let (outcome, stop) = launch(&entry, &mut app, dirs.as_ref(), &mut kb, &sigfd, uevents.as_ref(), &timer);
+            kb.rescan();
             if let Err(e) = kb.grab(true) {
                 eprintln!("pupinui: keyboard grab: {e}");
             }
@@ -345,8 +347,16 @@ pub fn run() -> io::Result<()> {
                 app.on_change(c, now);
             }
         }
-        if ready(4) && uevents.as_ref().is_some_and(power_uevents) {
-            app.battery_check(now);
+        if ready(4)
+            && let Some(u) = uevents.as_ref()
+        {
+            let (power, input) = uevents_about(u);
+            if power {
+                app.battery_check(now);
+            }
+            if input {
+                kb.rescan();
+            }
         }
         if ready(6) || ready(7) || link.retry_at().is_some_and(|t| t <= now) {
             for ev in link.poll(now) {
@@ -425,7 +435,7 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
         if fds[1].revents != 0 {
             drain(timer.0.as_raw_fd());
         }
-        let power = fds[2].revents != 0 && uevents.is_some_and(power_uevents);
+        let power = fds[2].revents != 0 && uevents.is_some_and(|u| uevents_about(u).0);
         if power || now >= read_at || app.battery_deadline().is_some_and(|t| now >= t) {
             read_at = now + BATTERY_POLL;
             app.battery_check(now);

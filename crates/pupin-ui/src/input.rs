@@ -6,8 +6,8 @@
 use crate::key::Key;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -19,10 +19,18 @@ const TAB: u16 = 15;
 const EVENT_SIZE: usize = 24;
 const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
 
-pub struct Keyboard {
+struct Dev {
+    path: PathBuf,
     file: File,
-    shift: bool,
     buf: Vec<u8>,
+}
+
+/// The built-in keyboard and any other keyboard plugged in or paired, behind one epoll fd.
+pub struct Keyboard {
+    epoll: OwnedFd,
+    devs: Vec<Dev>,
+    grabbed: bool,
+    shift: bool,
     held: Option<(u16, Key, Instant)>,
     repeat_at: Option<Instant>,
     tab: Option<Instant>,
@@ -35,27 +43,110 @@ pub struct Press {
     pub repeat: bool,
 }
 
-/// The tca8418's event device, found by its driver name.
-pub fn find() -> Option<PathBuf> {
-    fs::read_dir("/sys/class/input").ok()?.flatten().find_map(|entry| {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let dev = fs::read_to_string(entry.path().join("device/name")).unwrap_or_default();
-        (name.starts_with("event") && dev.trim().starts_with("tca8418")).then(|| PathBuf::from("/dev/input").join(name))
-    })
+/// Whether a `capabilities/key` bitmap has the letter rows Q-P and A: a keyboard, not a
+/// headphone jack or remote.
+fn has_letters(bitmap: &str) -> bool {
+    let low = bitmap.split_whitespace().last().and_then(|w| u64::from_str_radix(w, 16).ok()).unwrap_or(0);
+    (16..=25).chain([30]).all(|b| low & (1 << b) != 0)
+}
+
+/// Event devices of every keyboard, the tca8418 first.
+pub fn find() -> Vec<PathBuf> {
+    let mut found: Vec<(bool, PathBuf)> = fs::read_dir("/sys/class/input")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let caps = fs::read_to_string(entry.path().join("device/capabilities/key")).unwrap_or_default();
+            if !name.starts_with("event") || !has_letters(&caps) {
+                return None;
+            }
+            let dev = fs::read_to_string(entry.path().join("device/name")).unwrap_or_default();
+            Some((!dev.trim().starts_with("tca8418"), PathBuf::from("/dev/input").join(name)))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn epoll() -> io::Result<OwnedFd> {
+    // SAFETY: creates a new descriptor that we own from here on.
+    let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd was just returned by epoll_create1 and is not owned elsewhere.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn grab_fd(file: &File, on: bool) -> io::Result<()> {
+    // SAFETY: EVIOCGRAB takes an int flag on an evdev descriptor we own.
+    let r = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, on as libc::c_int) };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl Keyboard {
-    /// Opens and grabs the keyboard, so nothing else sees its keys.
+    /// Opens and grabs every keyboard, so nothing else sees their keys.
     pub fn open() -> io::Result<Self> {
-        let path = find().ok_or_else(|| io::Error::other("tca8418 keyboard not found"))?;
-        let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path)?;
-        let mut kb = Keyboard::from_file(file);
-        kb.grab(true)?;
+        let paths = find();
+        if paths.is_empty() {
+            return Err(io::Error::other("no keyboard found"));
+        }
+        let mut kb = Keyboard::new()?;
+        kb.grabbed = true;
+        for p in paths {
+            kb.add(p)?;
+        }
         Ok(kb)
     }
 
+    fn new() -> io::Result<Keyboard> {
+        Ok(Keyboard { epoll: epoll()?, devs: Vec::new(), grabbed: false, shift: false, held: None, repeat_at: None, tab: None })
+    }
+
+    fn add(&mut self, path: PathBuf) -> io::Result<()> {
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(&path)?;
+        if self.grabbed {
+            grab_fd(&file, true)?;
+        }
+        self.watch(&file)?;
+        self.devs.push(Dev { path, file, buf: Vec::new() });
+        Ok(())
+    }
+
+    fn watch(&self, file: &File) -> io::Result<()> {
+        let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: 0 };
+        // SAFETY: both descriptors are open; the kernel copies the event struct.
+        if unsafe { libc::epoll_ctl(self.epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, file.as_raw_fd(), &mut ev) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Picks up keyboards connected since the last call and drops the ones gone.
+    pub fn rescan(&mut self) {
+        self.devs.retain(|d| match (fs::metadata(&d.path), d.file.metadata()) {
+            (Ok(a), Ok(b)) => a.ino() == b.ino(),
+            _ => false,
+        });
+        for p in find() {
+            if !self.devs.iter().any(|d| d.path == p)
+                && let Err(e) = self.add(p.clone())
+            {
+                eprintln!("pupinui: keyboard {}: {e}", p.display());
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn from_file(file: File) -> Keyboard {
-        Keyboard { file, shift: false, buf: Vec::new(), held: None, repeat_at: None, tab: None }
+        let mut kb = Keyboard::new().unwrap();
+        kb.devs.push(Dev { path: PathBuf::new(), file, buf: Vec::new() });
+        kb
     }
 
     /// The held key stops repeating until it is pressed again.
@@ -64,19 +155,25 @@ impl Keyboard {
     }
 
     pub fn grab(&mut self, on: bool) -> io::Result<()> {
-        // SAFETY: EVIOCGRAB takes an int flag on an evdev descriptor we own.
-        let r = unsafe { libc::ioctl(self.file.as_raw_fd(), EVIOCGRAB as _, on as libc::c_int) };
-        if r != 0 {
-            return Err(io::Error::last_os_error());
+        self.grabbed = on;
+        let mut first = Ok(());
+        for d in &self.devs {
+            if let Err(e) = grab_fd(&d.file, on)
+                && first.is_ok()
+            {
+                first = Err(e);
+            }
         }
-        Ok(())
+        first
     }
 
     /// Drops everything queued and forgets held keys: what another program's user typed.
     pub fn discard(&mut self) {
         let mut chunk = [0u8; EVENT_SIZE * 32];
-        while matches!(self.file.read(&mut chunk), Ok(n) if n > 0) {}
-        self.buf.clear();
+        for d in &mut self.devs {
+            while matches!(d.file.read(&mut chunk), Ok(n) if n > 0) {}
+            d.buf.clear();
+        }
         self.held = None;
         self.repeat_at = None;
         self.tab = None;
@@ -97,12 +194,20 @@ impl Keyboard {
     /// held longer than [`REPEAT_MAX`] stops repeating.
     pub fn read(&mut self, now: Instant) -> Vec<Press> {
         let mut chunk = [0u8; EVENT_SIZE * 16];
-        while let Ok(n @ 1..) = self.file.read(&mut chunk) {
-            self.buf.extend_from_slice(&chunk[..n]);
-        }
+        let mut events = Vec::new();
+        self.devs.retain_mut(|d| {
+            loop {
+                match d.file.read(&mut chunk) {
+                    Ok(n @ 1..) => d.buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.raw_os_error() == Some(libc::ENODEV) => return false,
+                    _ => break,
+                }
+            }
+            let whole = d.buf.len() / EVENT_SIZE * EVENT_SIZE;
+            events.extend(d.buf.drain(..whole));
+            true
+        });
         let mut keys = Vec::new();
-        let whole = self.buf.len() / EVENT_SIZE * EVENT_SIZE;
-        let events: Vec<u8> = self.buf.drain(..whole).collect();
         for ev in events.as_chunks::<EVENT_SIZE>().0 {
             let kind = u16::from_le_bytes([ev[16], ev[17]]);
             let code = u16::from_le_bytes([ev[18], ev[19]]);
@@ -160,7 +265,7 @@ impl Keyboard {
 
 impl AsRawFd for Keyboard {
     fn as_raw_fd(&self) -> RawFd {
-        self.file.as_raw_fd()
+        self.epoll.as_raw_fd()
     }
 }
 
@@ -243,6 +348,13 @@ mod tests {
         kb.event(1, 103, 1, t0 + REPEAT_MAX);
         kb.cancel_repeat();
         assert!(kb.read(t0 + REPEAT_MAX + REPEAT_DELAY).is_empty());
+    }
+
+    #[test]
+    fn keyboards_are_told_apart_by_their_letter_keys() {
+        assert!(has_letters("fff 0 0 fffffffffffffffe"));
+        assert!(!has_letters("0 0 0 0"), "headphone jack");
+        assert!(!has_letters("1 0"));
     }
 
     #[test]
