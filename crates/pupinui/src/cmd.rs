@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Sees all output so far after every read; what it returns is written to stdin.
 pub type Answer<'a> = &'a mut dyn FnMut(&str) -> Option<String>;
@@ -69,10 +69,11 @@ impl Tool {
         let (stop, stopped) = mpsc::channel::<()>();
         let late = Arc::new(AtomicBool::new(false));
         let flag = late.clone();
-        std::thread::spawn(move || {
+        let deadline = Instant::now() + wait;
+        let timer = std::thread::spawn(move || {
             if stopped.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout) {
                 flag.store(true, Ordering::SeqCst);
-                // SAFETY: killing the process group we started; it is reaped only after this.
+                // SAFETY: killing the process group we started; it is reaped only after this thread ends.
                 unsafe { libc::kill(-pid, libc::SIGKILL) };
             }
         });
@@ -101,8 +102,21 @@ impl Tool {
             }
         }
         drop(stdin);
-        let status = child.wait();
         drop(stop);
+        let _ = timer.join();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Ok(s),
+                Ok(None) if Instant::now() >= deadline => {
+                    late.store(true, Ordering::SeqCst);
+                    // SAFETY: the group's leader is not reaped yet.
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    break child.wait();
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => break Err(e),
+            }
+        };
         let err = errs.join().unwrap_or_default();
         let out = plain(&String::from_utf8_lossy(&raw));
         if late.load(Ordering::SeqCst) {
@@ -158,6 +172,10 @@ mod tests {
         let e = sh.run(&["-c", "sleep 5 & sleep 5"], Duration::from_millis(200)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         assert!(t0.elapsed() < Duration::from_secs(3), "the whole group is killed");
+        let t0 = std::time::Instant::now();
+        let e = sh.run(&["-c", "exec >&- 2>&-; sleep 5"], Duration::from_millis(200)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(3), "also after it closed its output");
     }
 
     #[test]
