@@ -963,6 +963,7 @@ impl App {
 
     fn home_key(&mut self, k: Key) {
         let n = self.entries.len();
+        let k = if self.prefix.is_empty() { k.letter_arrows() } else { k };
         if let Some(saved) = self.moving.clone() {
             match k {
                 Key::Up | Key::Down | Key::Left | Key::Right => {
@@ -1570,6 +1571,32 @@ mod tests {
     }
 
     #[test]
+    fn fzxc_are_arrows_on_home_until_typing_starts() {
+        let mut t = setup("fzxc", &["Car", "Fox", "Zed", "Xen"]);
+        let now = t.t0;
+        let right = t.app.nav(Key::Right);
+        assert_ne!(right, t.app.sel);
+        t.app.key(Key::Char('c'), now);
+        assert_eq!(t.app.sel, right, "c is Right");
+        assert!(t.app.prefix.is_empty());
+        let down = t.app.nav(Key::Down);
+        assert_ne!(down, t.app.sel);
+        t.app.key(Key::Char('x'), now);
+        assert_eq!(t.app.sel, down, "x is Down");
+        let up = t.app.nav(Key::Up);
+        t.app.key(Key::Char('f'), now);
+        assert_eq!(t.app.sel, up, "f is Up");
+        let left = t.app.nav(Key::Left);
+        t.app.key(Key::Char('z'), now);
+        assert_eq!(t.app.sel, left, "z is Left");
+        t.app.key(Key::Char('F'), now);
+        assert_eq!(t.app.entries[t.app.sel].name, "Fox", "Shift+F starts a jump");
+        t.app.key(Key::Esc, now);
+        t.app.key(Key::Char('m'), now);
+        assert!(t.app.prefix.is_empty(), "a letter that matches nothing does not start typing");
+    }
+
+    #[test]
     fn carousel_shows_one_entry_and_its_neighbours() {
         let mut t = setup("carousel", &["Radio", "Notes"]);
         t.app.settings.layout = Layout::Carousel;
@@ -1586,7 +1613,7 @@ mod tests {
         t.app.key(Key::Char('r'), now);
         assert_eq!(t.app.entries[t.app.sel].name, "Rec");
         t.app.key(Key::Char('f'), now);
-        assert_eq!(t.app.entries[t.app.sel].name, "RF Heatmap", "f types, it is not an arrow on Home");
+        assert_eq!(t.app.entries[t.app.sel].name, "RF Heatmap", "f types once a name is being typed");
         t.app.key(Key::Char('q'), now);
         assert_eq!(t.app.prefix, "rf", "a letter that matches nothing is ignored");
         assert!(screen_text(&t.app).contains("rf_"));

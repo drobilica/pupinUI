@@ -53,7 +53,8 @@ Two layouts, picked in *Settings → Display → Home layout*:
 
 Settings and Terminal come first, then apps in install order. *Move* (key 6) picks a tile
 up; arrows move it, Enter drops it, Esc cancels. The order is saved. Typing letters jumps
-to the first name that starts with them; Esc clears.
+to the first name that starts with them; Esc clears. Until typing starts F X Z C are arrows,
+so use Shift to start with one of them.
 
 The status bar shows the breadcrumb, Wi-Fi and Bluetooth glyphs when connected, the 24 h
 clock (updated once a minute, only while the screen is on) and the battery. Dates follow
@@ -67,7 +68,7 @@ clock (updated once a minute, only while the screen is on) and the battery. Date
 | Enter | open |
 | Esc | back; on Home, clears the jump text, else opens the power menu |
 | 4-8 | softkeys under the screen |
-| a-z on Home | jump to a name |
+| a-z on Home | jump to a name (Shift for F X Z C) |
 | Fn+H | key help |
 | Fn+U / Fn+I | brightness down / up |
 | Fn+S / Fn+D | volume down / up (not wired yet) |
