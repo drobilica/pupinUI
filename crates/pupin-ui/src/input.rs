@@ -1,6 +1,7 @@
 //! The CardputerZero keyboard (tca8418) through evdev. The kernel driver does the Fn and Sym
 //! layers itself: Fn+F/X/Z/C are arrows, Fn+H Help, Fn+U/I brightness, Fn+S/D volume, Fn+A
-//! mute, Fn+J SysRq (screenshot). A short Tab press is Tab, a held one locks.
+//! mute, Fn+J SysRq (screenshot). A short Tab press is Tab, a held one locks. Each key also
+//! reports its matrix position (MSC_SCAN, row << 4 | column) whatever layer is on.
 //! Derived from zerotag's input.rs, MIT, Copyright (c) 2026 sukoshi1507.
 
 use crate::key::Key;
@@ -23,6 +24,7 @@ struct Dev {
     path: PathBuf,
     file: File,
     buf: Vec<u8>,
+    builtin: bool,
 }
 
 /// The built-in keyboard and any other keyboard plugged in or paired, behind one epoll fd.
@@ -36,6 +38,8 @@ pub struct Keyboard {
     held: Option<(u16, Key, Instant)>,
     repeat_at: Option<Instant>,
     tab: Option<Instant>,
+    scan: Option<u8>,
+    scans: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,12 +68,17 @@ pub fn find() -> Vec<PathBuf> {
             if !name.starts_with("event") || !has_letters(&caps) {
                 return None;
             }
-            let dev = fs::read_to_string(entry.path().join("device/name")).unwrap_or_default();
-            Some((!dev.trim().starts_with("tca8418"), PathBuf::from("/dev/input").join(name)))
+            let path = PathBuf::from("/dev/input").join(name);
+            Some((!builtin(&path), path))
         })
         .collect();
     found.sort();
     found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn builtin(path: &std::path::Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    fs::read_to_string(PathBuf::from("/sys/class/input").join(name).join("device/name")).is_ok_and(|n| n.trim().starts_with("tca8418"))
 }
 
 fn epoll() -> io::Result<OwnedFd> {
@@ -114,7 +123,7 @@ impl Keyboard {
     }
 
     fn new() -> io::Result<Keyboard> {
-        Ok(Keyboard { epoll: epoll()?, devs: Vec::new(), grabbed: false, shift: false, ctrl: false, alt: false, held: None, repeat_at: None, tab: None })
+        Ok(Keyboard { epoll: epoll()?, devs: Vec::new(), grabbed: false, shift: false, ctrl: false, alt: false, held: None, repeat_at: None, tab: None, scan: None, scans: Vec::new() })
     }
 
     fn add(&mut self, path: PathBuf) -> io::Result<()> {
@@ -123,7 +132,8 @@ impl Keyboard {
             grab_fd(&file, true)?;
         }
         self.watch(&file)?;
-        self.devs.push(Dev { path, file, buf: Vec::new() });
+        let builtin = builtin(&path);
+        self.devs.push(Dev { path, file, buf: Vec::new(), builtin });
         Ok(())
     }
 
@@ -158,7 +168,7 @@ impl Keyboard {
     #[cfg(test)]
     fn from_file(file: File) -> Keyboard {
         let mut kb = Keyboard::new().unwrap();
-        kb.devs.push(Dev { path: PathBuf::new(), file, buf: Vec::new() });
+        kb.devs.push(Dev { path: PathBuf::new(), file, buf: Vec::new(), builtin: true });
         kb
     }
 
@@ -191,6 +201,8 @@ impl Keyboard {
     }
 
     fn forget(&mut self) {
+        self.scan = None;
+        self.scans.clear();
         self.held = None;
         self.repeat_at = None;
         self.tab = None;
@@ -213,7 +225,7 @@ impl Keyboard {
     /// held longer than [`REPEAT_MAX`] stops repeating.
     pub fn read(&mut self, now: Instant) -> Vec<Press> {
         let mut chunk = [0u8; EVENT_SIZE * 16];
-        let mut events = Vec::new();
+        let mut events: Vec<(bool, Vec<u8>)> = Vec::new();
         let before = self.devs.len();
         self.devs.retain_mut(|d| {
             loop {
@@ -224,19 +236,24 @@ impl Keyboard {
                 }
             }
             let whole = d.buf.len() / EVENT_SIZE * EVENT_SIZE;
-            events.extend(d.buf.drain(..whole));
+            events.push((d.builtin, d.buf.drain(..whole).collect()));
             true
         });
         if self.devs.len() < before {
             self.forget();
         }
         let mut keys = Vec::new();
-        for ev in events.as_chunks::<EVENT_SIZE>().0 {
-            let kind = u16::from_le_bytes([ev[16], ev[17]]);
-            let code = u16::from_le_bytes([ev[18], ev[19]]);
-            let value = i32::from_le_bytes([ev[20], ev[21], ev[22], ev[23]]);
-            if let Some(key) = self.event(kind, code, value, now) {
-                keys.push(Press { key, repeat: false });
+        for (builtin, bytes) in &events {
+            for ev in bytes.as_chunks::<EVENT_SIZE>().0 {
+                let kind = u16::from_le_bytes([ev[16], ev[17]]);
+                let code = u16::from_le_bytes([ev[18], ev[19]]);
+                let value = i32::from_le_bytes([ev[20], ev[21], ev[22], ev[23]]);
+                if *builtin {
+                    self.note_scan(kind, code, value);
+                }
+                if let Some(key) = self.event(kind, code, value, now) {
+                    keys.push(Press { key, repeat: false });
+                }
             }
         }
         if let Some(t) = self.tab
@@ -256,6 +273,21 @@ impl Keyboard {
             }
         }
         keys
+    }
+
+    /// Matrix positions of the built-in keys pressed since the last call, modifiers and Fn
+    /// included.
+    pub fn take_scans(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.scans)
+    }
+
+    fn note_scan(&mut self, kind: u16, code: u16, value: i32) {
+        match (kind, code, value) {
+            (4, 4, v) => self.scan = u8::try_from(v).ok(),
+            (1, _, 1) => self.scans.extend(self.scan.take()),
+            (1, _, _) => self.scan = None,
+            _ => {}
+        }
     }
 
     fn event(&mut self, kind: u16, code: u16, value: i32, now: Instant) -> Option<Key> {
@@ -410,6 +442,16 @@ mod tests {
         kb.event(1, TAB, 1, t0);
         kb.read(t0 + LOCK_HOLD);
         assert_eq!(kb.event(1, TAB, 0, t0 + LOCK_HOLD * 2), None, "no Tab after locking");
+    }
+
+    #[test]
+    fn built_in_presses_report_their_matrix_position() {
+        let mut kb = Keyboard::from_file(File::open("/dev/null").unwrap());
+        for (kind, code, value) in [(4, 4, 0x42), (1, 389, 1), (4, 4, 0x42), (1, 389, 0), (4, 4, 0x23), (1, 103, 1), (1, 30, 1)] {
+            kb.note_scan(kind, code, value);
+        }
+        assert_eq!(kb.take_scans(), [0x42, 0x23], "Fn, then F as Up; a press without a scan adds nothing");
+        assert!(kb.take_scans().is_empty());
     }
 
     #[test]
