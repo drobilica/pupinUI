@@ -165,7 +165,7 @@ impl AsRawFd for Watcher {
 }
 
 /// (watch, file name) of each `struct inotify_event` in `buf`.
-fn parse_events(buf: &[u8]) -> Vec<(i32, String)> {
+pub(crate) fn parse_events(buf: &[u8]) -> Vec<(i32, String)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 16 <= buf.len() {

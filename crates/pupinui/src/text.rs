@@ -127,3 +127,53 @@ pub fn wifi_connected(ssid: &str) -> String {
 pub fn bt_connected(n: usize) -> String {
     format!("{n} connected")
 }
+
+pub const DEVELOPER: &str = "Developer";
+pub const USB_DEBUGGING: &str = "USB debugging";
+pub const APPROVED: &str = "Approved computers";
+pub const COMPUTERS: &str = "Computers";
+pub const STATUS: &str = "Status";
+pub const ON: &str = "On";
+pub const OFF: &str = "Off";
+pub const ADB_WAITING: &str = "Waiting for cable";
+pub const ADB_CONNECTED: &str = "Connected";
+pub const ADB_NO_ANSWER: &str = "no answer from the helper";
+pub const ADB_GUIDE: [&str; 3] = ["1 Slide LEFT switch OTG → USB", "2 USB hub & peripherals turn OFF", "3 Cable → top-right USB-C port"];
+pub const ADB_GUIDE_DONE: [&str; 2] = ["Done? Turn off, slide the switch", "back: hub & peripherals return."];
+pub const ADB_NOTE: [&str; 2] = ["With the switch left, the Ethernet", "and USB ports are off."];
+pub const PROMPT_TITLE: &str = "Allow USB debugging?";
+pub const ALLOW_ONCE: &str = "Allow once";
+pub const ALWAYS_ALLOW: &str = "Always allow this computer";
+pub const DENY: &str = "Deny";
+pub const ONCE: &str = "Once";
+pub const ALWAYS: &str = "Always";
+pub const KEY_LABEL: &str = "Key";
+pub const UNKNOWN_COMPUTER: &str = "Unknown computer";
+pub const REVOKE: &str = "Revoke";
+pub const REVOKE_BODY: [&str; 2] = ["It must be approved again", "the next time it connects."];
+pub const NO_COMPUTERS: &str = "No approved computers.";
+pub const NO_COMPUTERS_BODY: [&str; 2] = ["Choose Always allow when a", "computer asks to connect."];
+
+pub fn adb_usb(state: &str) -> String {
+    format!("USB {state}")
+}
+
+pub fn adb_failed(e: &dyn std::fmt::Display) -> String {
+    format!("USB debugging: {e}")
+}
+
+pub fn prompt_title(n: usize) -> String {
+    if n > 1 { format!("{PROMPT_TITLE} (1/{n})") } else { PROMPT_TITLE.into() }
+}
+
+pub fn allowed(label: &str) -> String {
+    format!("Allowed {label}")
+}
+
+pub fn revoke_title(label: &str) -> String {
+    format!("Revoke {label}?")
+}
+
+pub fn revoked(label: &str) -> String {
+    format!("Revoked {label}")
+}
