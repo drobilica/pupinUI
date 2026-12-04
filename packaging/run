@@ -1,0 +1,43 @@
+#!/bin/sh
+cur=/usr/bin/pupinui
+prev=/usr/lib/pupinui/pupinui.previous
+good=/var/lib/pupinui/good
+ready=${PUPINUI_RUNTIME:-/run/pupinui}/ready
+ident() { stat -c %d.%i.%s.%Y "$1" 2>/dev/null; }
+uptime() { cut -d. -f1 /proc/uptime; }
+mark_good() {
+    sleep 60
+    kill -0 "$1" 2>/dev/null && [ -e "$ready" ] || return
+    id=$(ident "$cur")
+    [ "$(cat "$good" 2>/dev/null)" = "$id" ] || { echo "$id" > "$good.new" && mv -f "$good.new" "$good"; }
+}
+bin=$cur
+fails=0
+gave_up=
+while :; do
+    if [ "$bin" = "$prev" ] && [ "$(ident "$cur")" != "$gave_up" ]; then
+        bin=$cur
+        fails=0
+    fi
+    start=$(uptime)
+    "$bin" device &
+    pid=$!
+    [ "$bin" != "$cur" ] || mark_good "$pid" &
+    wait "$pid"
+    rc=$?
+    [ "$rc" -ne 0 ] || exit 0
+    [ $(($(uptime) - start)) -lt 60 ] || fails=0
+    fails=$((fails + 1))
+    if [ "$fails" -ge 3 ]; then
+        if [ "$bin" = "$cur" ] && [ -x "$prev" ]; then
+            echo "pupinui: failed 3 times in a row, starting the previous version" >&2
+            gave_up=$(ident "$cur")
+            bin=$prev
+            fails=0
+        else
+            echo "pupinui: failed 3 times in a row, handing the screen to a text console" >&2
+            exit 1
+        fi
+    fi
+    sleep 1
+done

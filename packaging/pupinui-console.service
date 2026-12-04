@@ -1,0 +1,16 @@
+[Unit]
+Description=Text console on the screen while pupinUI cannot run
+Conflicts=pupinui.service
+After=pupinui.service
+
+[Service]
+ExecStart=/usr/lib/pupinui/console
+ExecStopPost=/usr/lib/pupinui/console release
+Restart=always
+RestartSec=1
+UtmpIdentifier=tty1
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty
+StandardOutput=journal

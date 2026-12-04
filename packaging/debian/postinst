@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+marker=/var/lib/pupinui/reenable
+running() { [ -d /run/systemd/system ]; }
+case "$1" in
+configure)
+    ! running || systemctl daemon-reload || true
+    if [ -z "$2" ] || [ -e $marker ]; then
+        systemctl enable pupinui.service >/dev/null 2>&1 || true
+        rm -f $marker
+    fi
+    ;;
+abort-remove)
+    if [ -e $marker ]; then
+        systemctl enable pupinui.service >/dev/null 2>&1 || true
+        rm -f $marker
+        ! running || systemctl start pupinui.service || true
+    fi
+    ;;
+esac

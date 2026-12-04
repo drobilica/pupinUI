@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ]; then
+    if systemctl is-enabled --quiet pupinui.service 2>/dev/null; then
+        install -d /var/lib/pupinui
+        touch /var/lib/pupinui/reenable
+    fi
+    systemctl disable pupinui.service >/dev/null 2>&1 || true
+    [ ! -d /run/systemd/system ] || systemctl stop pupinui.service pupinui-console.service || true
+fi

@@ -1,0 +1,19 @@
+[Unit]
+Description=pupinUI home screen
+After=pupinos-firstboot.service systemd-udev-trigger.service
+OnFailure=pupinui-console.service
+StartLimitIntervalSec=0
+
+[Service]
+User=1000
+ExecStart=/usr/lib/pupinui/run
+Restart=always
+RestartPreventExitStatus=1
+RestartSec=1
+RuntimeDirectory=pupinui
+RuntimeDirectoryMode=0700
+StateDirectory=pupinui
+Environment=PUPINUI_RUNTIME=/run/pupinui XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+
+[Install]
+WantedBy=multi-user.target

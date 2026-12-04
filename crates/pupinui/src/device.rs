@@ -23,6 +23,7 @@ const KILL_AFTER: Duration = Duration::from_secs(3);
 const BATTERY_POLL: Duration = Duration::from_secs(60);
 const POWER_WAIT: Duration = Duration::from_secs(10);
 const KEYBOARD_WAIT: Duration = Duration::from_secs(5);
+const SCREEN_WAIT: Duration = Duration::from_secs(15);
 
 fn check(r: i32) -> io::Result<OwnedFd> {
     if r < 0 {
@@ -126,6 +127,18 @@ fn pfd(fd: Option<RawFd>) -> libc::pollfd {
     libc::pollfd { fd: fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 }
 }
 
+/// Early at boot the panel driver may not have probed yet, or udev not given the node its group.
+fn open_framebuffer() -> io::Result<Framebuffer> {
+    let until = Instant::now() + SCREEN_WAIT;
+    loop {
+        match Framebuffer::open() {
+            Ok(fb) => return Ok(fb),
+            Err(e) if Instant::now() >= until => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+}
+
 /// Early at boot the keyboard may not be there yet, or the previous owner may still hold it.
 fn open_keyboard() -> io::Result<Keyboard> {
     let until = Instant::now() + KEYBOARD_WAIT;
@@ -139,8 +152,11 @@ fn open_keyboard() -> io::Result<Keyboard> {
 }
 
 pub fn run() -> io::Result<()> {
+    let ready = status::runtime_dir().join("ready");
+    let _ = std::fs::remove_file(&ready);
+    let mut marked_ready = false;
     let sigfd = signal_fd()?;
-    let mut fb = Framebuffer::open()?;
+    let mut fb = open_framebuffer()?;
     if let Err(e) = fb.reset_panel() {
         eprintln!("pupinui: panel reset: {e}");
     }
@@ -216,6 +232,9 @@ pub fn run() -> io::Result<()> {
             app.draw(&mut canvas);
             if let Err(e) = fb.present(&canvas) {
                 break Err(e);
+            }
+            if !marked_ready {
+                marked_ready = std::fs::write(&ready, b"").is_ok();
             }
         }
         if std::mem::take(&mut app.shot) {

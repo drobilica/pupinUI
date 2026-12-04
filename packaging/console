@@ -1,0 +1,16 @@
+#!/bin/sh
+if [ "${1:-}" = release ]; then
+    for v in /sys/class/vtconsole/vtcon*; do
+        grep -q "frame buffer" "$v/name" 2>/dev/null && echo 0 > "$v/bind"
+    done
+    exit 0
+fi
+user=$(getent passwd 1000 | cut -d: -f1)
+for b in /sys/class/backlight/*; do
+    [ -w "$b/brightness" ] || continue
+    echo $(($(cat "$b/max_brightness") / 2)) > "$b/brightness"
+    [ ! -w "$b/bl_power" ] || echo 0 > "$b/bl_power"
+done
+[ ! -w /sys/class/graphics/fb0/device/reset ] || echo 1 > /sys/class/graphics/fb0/device/reset
+perl -e 'open(my $f, "+<", "/dev/fb0") or die "fb0: $!\n"; ioctl($f, 0x4610, pack("LL", 1, 0)) or die "FBIOPUT_CON2FBMAP: $!\n"' || true
+exec /sbin/agetty --autologin "${user:-root}" --noclear --noissue tty1 linux

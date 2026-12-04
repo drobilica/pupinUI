@@ -190,6 +190,21 @@ PUPINUI_HOST=user@device ./deploy.sh    # build and install to /usr/local/bin
 On the device it runs as the normal login user (`pupinui device`), with access to the
 framebuffer, input and backlight.
 
+### Package
+
+`packaging/build-deb.sh` builds `dist/pupinui_<version>-<rev>_arm64.deb` on any Linux host.
+CI builds it on every push; a `v<version>` tag publishes it as a release, and from there to
+the pupinOS apt repository. The package installs:
+
+- `pupinui.service`: starts the home screen at boot as the first user (uid 1000), needing
+  only the screen and keyboard, no login session. Status and message folders are under
+  `/run/pupinui` (`$PUPINUI_RUNTIME`); `/run/pupinui/ready` appears once the first frame is
+  on the screen.
+- A fallback: after three failures in a row, each within a minute, the version from before
+  the last upgrade runs; if that fails three times too, `pupinui-console.service` puts a
+  text console with automatic login on the screen.
+- Upgrades do not restart the running home screen; the new version starts the next time.
+
 ### Driving it remotely
 
 With `PUPINUI_BRIDGE=1` (or `bridge: on`), pupinUI listens on 127.0.0.1, TCP port 7879,

@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  deb:
+    needs: test
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup target add aarch64-unknown-linux-musl
+      - run: packaging/build-deb.sh
+      - uses: actions/upload-artifact@v5
+        with:
+          name: pupinui-deb
+          path: dist/*.deb
+          retention-days: 14
+      - name: version matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: ls "dist/pupinui_${GITHUB_REF_NAME#v}-"*_arm64.deb
+      - name: release (drobilica.com/apt picks it up within the hour)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber dist/*.deb
+          else
+            gh release create "$GITHUB_REF_NAME" --title "pupinUI $GITHUB_REF_NAME" --generate-notes dist/*.deb
+          fi

@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+case "$1" in
+remove)
+    rm -f /usr/lib/pupinui/pupinui.previous /usr/lib/pupinui/pupinui.previous.new
+    rmdir /usr/lib/pupinui 2>/dev/null || true
+    ;;
+purge)
+    rm -f /usr/lib/pupinui/pupinui.previous /usr/lib/pupinui/pupinui.previous.new
+    rmdir /usr/lib/pupinui 2>/dev/null || true
+    rm -rf /var/lib/pupinui
+    ;;
+esac
+[ ! -d /run/systemd/system ] || systemctl daemon-reload || true
