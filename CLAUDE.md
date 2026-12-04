@@ -8,7 +8,7 @@ framebuffer. Shipped as the `pupinui` Debian package through drobilica.com/apt.
 ```sh
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-./deploy.sh   # device check; host from $PUPINUI_HOST or the git-ignored `.pupinui-host`
+./deploy.sh   # device check over ADB, or SSH to $PUPINUI_HOST / the git-ignored `.pupinui-host`
 ```
 
 If no device address is set, ask the owner for it; never put it in the repo.

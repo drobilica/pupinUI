@@ -275,11 +275,12 @@ For the device, a static arm64 binary needs only `rustup target add
 aarch64-unknown-linux-musl`:
 
 ```sh
-cargo build --release --target aarch64-unknown-linux-musl --no-default-features -p pupinui
-PUPINUI_HOST=user@device ./deploy.sh    # build and copy to the device
+./deploy.sh    # build the package, install it on the device, restart and check it runs
 ```
 
-`deploy.sh` installs to `/usr/local/bin`; the pupinOS service runs `/usr/bin/pupinui`.
+`deploy.sh` reaches the device over USB debugging (ADB) or SSH (`PUPINUI_HOST=user@host` or
+`.pupinui-host`). It installs a `<version>-1+dev<time>` package, so apt keeps it until the next
+release.
 
 On the device it runs as the normal login user (`pupinui device`), with access to the
 framebuffer, input and backlight.
