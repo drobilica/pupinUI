@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Weather Station
+Comment=Sensors nearby
+Exec=sleep 1
+X-Pupin-Status=weather

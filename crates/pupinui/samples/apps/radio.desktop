@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Radio
+Comment=FM and DAB
+Exec=sleep 1
+X-Pupin-Icon=../icons/radio.png

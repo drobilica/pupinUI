@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Crash Test
+Comment=Dies with SIGSEGV
+Exec=sh -c "kill -SEGV $$"

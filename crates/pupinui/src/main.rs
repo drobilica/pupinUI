@@ -1,10 +1,42 @@
 //! pupinUI, the pupinOS home screen. GPL-3.0-or-later.
 
+mod app;
 mod clock;
+mod ctl;
+#[cfg(target_os = "linux")]
+mod device;
+mod home;
 mod probes;
 mod registry;
 mod settings;
+#[cfg(feature = "sim")]
+mod sim;
 mod status;
 mod text;
 
-fn main() {}
+pub const BRIDGE_PORT: u16 = 7879;
+pub const BRIDGE_MAGIC: &str = "pupinui";
+
+const USAGE: &str = "usage: pupinui [device | sim | ctl <host> <steps...> | version]";
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let result: Result<(), String> = match args.get(1).map(String::as_str) {
+        Some("ctl") => ctl::run(&args[2..]).map_err(|e| e.to_string()),
+        Some("version") => {
+            println!("pupinui {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Some("device") => device::run().map_err(|e| e.to_string()),
+        #[cfg(all(target_os = "linux", not(feature = "sim")))]
+        None => device::run().map_err(|e| e.to_string()),
+        #[cfg(feature = "sim")]
+        None | Some("sim") => sim::run(),
+        _ => Err(USAGE.into()),
+    };
+    if let Err(e) = result {
+        eprintln!("pupinui: {e}");
+        std::process::exit(1);
+    }
+}
