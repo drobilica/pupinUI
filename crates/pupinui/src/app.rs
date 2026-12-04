@@ -30,6 +30,7 @@ mod terminal;
 pub const DIM_PCT: u8 = 20;
 pub const OFF_AFTER_DIM: Duration = Duration::from_secs(10);
 pub const TOAST: Duration = Duration::from_secs(2);
+pub const DOUBLE_ESC: Duration = Duration::from_millis(400);
 pub const TOAST_ERROR: Duration = Duration::from_secs(4);
 pub const LOW_PCT: u8 = 15;
 /// The low-battery warning comes back only after charging or above this.
@@ -196,6 +197,7 @@ pub struct App {
     stack: Vec<Screen>,
     help: bool,
     taps: Option<(Key, u8, Instant)>,
+    last_esc: Option<Instant>,
     prefix: String,
     moving: Option<Vec<String>>,
     lines: HashMap<String, String>,
@@ -293,6 +295,7 @@ impl App {
             stack: vec![Screen::Home],
             help: false,
             taps: None,
+            last_esc: None,
             prefix: String::new(),
             moving: None,
             lines: HashMap::new(),
@@ -1231,7 +1234,7 @@ impl App {
             return self.prompt_key(k, now);
         }
         if self.top() == Screen::Terminal {
-            return self.term_key(k);
+            return self.term_key(k, now);
         }
         if self.help {
             self.help = false;
@@ -3472,6 +3475,16 @@ mod tests {
         assert!(t.app.term.running());
         t.app.key(Key::Enter, now);
         assert!(screen_text(&t.app).contains("got f5"), "the same shell");
+        let s = Duration::from_secs(1);
+        t.app.key(Key::Esc, now + s);
+        t.app.key(Key::Esc, now + s * 2);
+        assert_eq!(t.app.top(), Screen::Terminal, "slow Escs go to the shell");
+        t.app.key(Key::Esc, now + s * 3);
+        t.app.key(Key::Esc, now + s * 3 + DOUBLE_ESC / 2);
+        assert_eq!(t.app.top(), Screen::Home, "a quick double Esc goes Home");
+        t.app.key(Key::Enter, now + s * 4);
+        assert_eq!(t.app.top(), Screen::Terminal);
+        t.app.key(Key::Enter, now + s * 4);
         for k in [Key::Char('q'), Key::Enter] {
             t.app.key(k, now);
         }

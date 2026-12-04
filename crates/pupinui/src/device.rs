@@ -10,7 +10,7 @@ use crate::status::{self, Dirs, Watcher};
 use pupin_ui::fb::Framebuffer;
 use pupin_ui::input::Keyboard;
 use pupin_ui::power::Backlight;
-use pupin_ui::Canvas;
+use pupin_ui::{Canvas, Key};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -419,6 +419,7 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
     let (mut quit, mut stopping) = (false, false);
     let mut kill_at = None;
     let mut read_at = Instant::now() + BATTERY_POLL;
+    let mut last_esc: Option<Instant> = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Ok(s),
@@ -431,7 +432,7 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
             kill_at = None;
         }
         timer.arm(earliest(kill_at, earliest(Some(read_at), app.battery_deadline())), now);
-        let mut fds = [pfd(Some(sigfd.as_raw_fd())), pfd(Some(timer.0.as_raw_fd())), pfd(uevents.map(|u| u.as_raw_fd()))];
+        let mut fds = [pfd(Some(sigfd.as_raw_fd())), pfd(Some(timer.0.as_raw_fd())), pfd(uevents.map(|u| u.as_raw_fd())), pfd(Some(kb.as_raw_fd()))];
         poll(&mut fds);
         let now = Instant::now();
         let mut stop = false;
@@ -441,6 +442,17 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
         }
         if fds[1].revents != 0 {
             drain(timer.0.as_raw_fd());
+        }
+        if fds[3].revents != 0 {
+            for p in kb.read(now) {
+                if p.repeat || p.key != Key::Esc {
+                    continue;
+                }
+                if last_esc.is_some_and(|t| now.duration_since(t) <= crate::app::DOUBLE_ESC) {
+                    stop = true;
+                }
+                last_esc = Some(now);
+            }
         }
         let power = fds[2].revents != 0 && uevents.is_some_and(|u| uevents_about(u).0);
         if power || now >= read_at || app.battery_deadline().is_some_and(|t| now >= t) {

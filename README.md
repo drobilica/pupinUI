@@ -90,8 +90,8 @@ bar, with `TERM=linux`. Every key goes to the shell, numbers, Esc and F X Z C in
 Tab is a short press; Ctrl and Alt combinations work. Shift+↑ ↓ scroll back through the
 last 500 lines; any other key returns to the bottom.
 
-**Fn+H** shows the keys; **Enter** there (or softkey 4-5) goes back to Home. The shell keeps
-running and Terminal opens it again. `exit` ends it and returns to Home; the next open
+**Esc twice** within 0.4 s goes back to Home (the first Esc still reaches the shell); so does
+**Enter** on the Fn+H key list. The shell keeps running and Terminal opens it again. `exit` ends it and returns to Home; the next open
 starts a new one.
 
 The emulator covers what the Linux console's terminfo uses: cursor movement, erase, scroll
@@ -202,7 +202,9 @@ X-Pupin-Status=weather
 Entries in `/usr/share/APPLaunch/applications/` are shown too, read-only.
 
 When the user opens an app, pupinUI stops drawing, releases the keyboard and waits. When
-the app exits it takes the keyboard back, resets the panel and redraws. One app runs at a
+the app exits it takes the keyboard back, resets the panel and redraws. **Esc twice** within
+0.4 s asks the app to quit (SIGTERM, then SIGKILL after a few seconds); the app still sees
+both Escs. One app runs at a
 time, in its own process group, with stdin from `/dev/null`. If it crashes or exits with
 an error, a message says so. When pupinUI is stopped, or the battery is empty, the app's
 process group gets SIGTERM and, 3 s later, SIGKILL.
