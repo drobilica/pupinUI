@@ -2,7 +2,7 @@
 name = "pupin-ui"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license = "MIT AND BSD-2-Clause"
 description = "Small-screen UI kit for the M5Stack CardputerZero: RGB565 framebuffer, Spleen fonts, themes, widgets, keyboard, debug bridge"
 
 [dependencies]
