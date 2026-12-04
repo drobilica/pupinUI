@@ -1,0 +1,14 @@
+[package]
+name = "pupinui"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "pupinOS home screen: launcher and Settings for small handheld screens"
+
+[dependencies]
+pupin-ui = { path = "../pupin-ui" }
+libc = "0.2"
+
+[features]
+default = ["sim"]
+sim = ["pupin-ui/sim"]
