@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "pupin-ui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "minifb",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "pupinui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "pupin-ui",
