@@ -9,7 +9,8 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 > **Status:** phase A works on the device: the home screen (Grid and Carousel), Settings
 > (Display, Battery, Power, About, Developer with USB debugging), launching apps,
 > screen-off and low battery. Settings → Updates, Sound, Wi-Fi and Bluetooth are done but
-> not yet tried on the device. The Terminal says *coming*.
+> not yet tried on the device. The Terminal works on a desktop host, not yet tried on
+> the device.
 
 ## Design
 
@@ -68,7 +69,7 @@ clock (updated once a minute, only while the screen is on) and the battery. Date
 | arrows (Fn+F X Z C) | move |
 | Enter | open |
 | Esc | back; on Home, clears the jump text, else opens the menu: Lock, Power off, Reboot |
-| hold Tab | lock the screen; hold again to unlock. While locked only Fn keys work |
+| hold Tab | lock the screen; hold again to unlock. While locked only Fn keys work. A short press is Tab |
 | 4-8 | softkeys under the screen |
 | a-z on Home | jump to a name (Shift for F X Z C) |
 | Fn+H | key help |
@@ -76,8 +77,29 @@ clock (updated once a minute, only while the screen is on) and the battery. Date
 | Fn+S / Fn+D | volume down / up |
 | Fn+A | mute |
 | Fn+J | screenshot to `~/Pictures/pupinui/` as PNG |
+| Shift+↑ ↓ | arrows; in the Terminal, scroll back |
+| Ctrl, Alt + key | for the Terminal |
 
 The Fn shortcuts only work while pupinUI has the screen; a running app gets every key.
+
+## Terminal
+
+*Terminal* on Home runs the user's login shell (`$SHELL`, else the one in `/etc/passwd`,
+else `/bin/bash`, else `/bin/sh`) in `$HOME` on a pseudo-terminal, 40x9 under the status
+bar, with `TERM=linux`. Every key goes to the shell, numbers, Esc and F X Z C included;
+Tab is a short press; Ctrl and Alt combinations work. Shift+↑ ↓ scroll back through the
+last 500 lines; any other key returns to the bottom.
+
+**Fn+H** shows the keys; **Enter** there (or softkey 4-5) goes back to Home. The shell keeps
+running and Terminal opens it again. `exit` ends it and returns to Home; the next open
+starts a new one.
+
+The emulator covers what the Linux console's terminfo uses: cursor movement, erase, scroll
+regions, insert and delete, the 8 colours and their bright forms (256 and RGB colours
+mapped to the nearest), bold, underline, reverse, the line-drawing set, saved cursor,
+cursor visibility, application cursor keys and the alternate screen (1049). The shell is
+read while the screen is off, so it never stalls; it is not read while an app has the
+screen.
 
 ## Power
 
@@ -270,7 +292,7 @@ pupinui ctl user@device right right enter wait:500 text shot:home.png
 | Crate | What | License |
 |---|---|---|
 | `crates/pupin-ui` | framebuffer, fonts, themes, widgets, keyboard, backlight, simulator, bridge; for any app that wants to look the same | MIT |
-| `crates/pupinui` | the home screen and Settings | GPL-3.0-or-later |
+| `crates/pupinui` | the home screen, Settings and the Terminal | GPL-3.0-or-later |
 
 ## License
 
