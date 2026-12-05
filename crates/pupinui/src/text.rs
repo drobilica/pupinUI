@@ -102,7 +102,7 @@ pub fn status_coming(name: &str) -> String {
     format!("{name}: {COMING}")
 }
 
-pub fn battery_low(pct: u8) -> String {
+pub fn battery_low(pct: u32) -> String {
     format!("Battery low: {pct}%")
 }
 

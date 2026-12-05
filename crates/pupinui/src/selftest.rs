@@ -3,7 +3,7 @@
 use crate::cmd::Tool;
 use crate::jobs::{Wake, Worker};
 use crate::probes::{Bt, Wifi};
-use pupin_ui::power::Battery;
+use pupin_engine::api::power::Battery;
 use pupin_ui::Key;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};

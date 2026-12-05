@@ -1,10 +1,11 @@
 //! The device main loop: sleeps in poll() on the keyboard, signals, one timer, inotify,
-//! fuel gauge uevents, adbd's framework socket, the debug bridge and the Terminal's shell,
-//! and wakes only when one of them has news.
+//! input uevents, the power engine, adbd's framework socket, the debug bridge and the
+//! Terminal's shell, and wakes only when one of them has news.
 
 use crate::adb;
-use crate::app::{self, App, Config, Light, Power, RealProbe};
+use crate::app::{self, App, Config, Light, RealProbe};
 use crate::control::Control;
+use crate::power_link::PowerLink;
 use crate::registry;
 use crate::settings::{self, Settings};
 use crate::status::{self, Dirs, Watcher};
@@ -15,19 +16,13 @@ use pupin_ui::power::Backlight;
 use pupin_ui::{Canvas, Key};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 const SIGNALS: [i32; 4] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGCHLD];
 /// An app asked to stop gets this long before SIGKILL.
 const KILL_AFTER: Duration = Duration::from_secs(3);
-/// While an app runs, the fuel gauge is read at least this often besides its uevents.
-const BATTERY_POLL: Duration = Duration::from_secs(60);
-const POWER_WAIT: Duration = Duration::from_secs(10);
-/// `kernel-trial reboot` first copies a kernel and its overlays to the boot partition.
-const TRIAL_WAIT: Duration = Duration::from_secs(90);
 const KEYBOARD_WAIT: Duration = Duration::from_secs(5);
-const KERNEL_TRIAL: &str = "/usr/lib/pupinos/kernel-trial";
 const SCREEN_WAIT: Duration = Duration::from_secs(15);
 
 fn check(r: i32) -> io::Result<OwnedFd> {
@@ -92,8 +87,7 @@ fn drain(fd: RawFd) {
     while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
 }
 
-/// Kernel uevents (the fuel gauge sends one when its reading changes) and udev's, which come
-/// once a new input node has its group.
+/// Kernel and udev uevents; udev's come once a new input node has its group.
 fn uevent_socket() -> io::Result<OwnedFd> {
     // SAFETY: a netlink socket bound to the kernel's uevent group.
     unsafe {
@@ -108,19 +102,17 @@ fn uevent_socket() -> io::Result<OwnedFd> {
     }
 }
 
-/// Whether any waiting uevent is about a power supply, and whether any is about an input
-/// device. Every uevent wakes the loop (a socket filter cannot find SUBSYSTEM= at its varying
-/// offset), but the others are dropped here without a redraw.
-fn uevents_about(fd: &OwnedFd) -> (bool, bool) {
-    let (mut any, mut input) = (false, false);
+/// Whether any waiting uevent is about an input device. Every uevent wakes the loop (a socket
+/// filter cannot find SUBSYSTEM= at its varying offset), but the others are dropped here.
+fn input_uevents(fd: &OwnedFd) -> bool {
+    let mut input = false;
     let mut buf = [0u8; 4096];
     loop {
         // SAFETY: reading one datagram into our buffer.
         let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
         if n <= 0 {
-            return (any, input);
+            return input;
         }
-        any |= buf[..n as usize].split(|&b| b == 0).any(|f| f == b"SUBSYSTEM=power_supply");
         input |= buf[..n as usize].split(|&b| b == 0).any(|f| f == b"SUBSYSTEM=input");
     }
 }
@@ -224,9 +216,12 @@ pub fn run() -> io::Result<()> {
     let start_watch = |app: &App| Watcher::start(dirs.as_ref(), &app.app_dirs()).map_err(|e| eprintln!("pupinui: inotify: {e}")).ok();
     let mut watcher = start_watch(&app);
     app.refresh_all(now);
+    let (mut power, news) = PowerLink::open(now);
+    for n in news {
+        app.power_news(n, now);
+    }
     let mut canvas = Canvas::new();
     let mut lit = app.light;
-    let mut power_job: Option<PowerJob> = None;
     let mut link = adb::Link::new(adb::Link::socket_path());
     let mut control = Control::bind().map_err(|e| eprintln!("pupinui: control socket: {e}")).ok();
     let mut text_seq = 0u64;
@@ -279,7 +274,7 @@ pub fn run() -> io::Result<()> {
             if let Some(c) = control.as_mut() {
                 c.broadcast(&state_event(&app, Some(&entry.id)));
             }
-            let (outcome, stop) = launch(&entry, &mut app, dirs.as_ref(), &mut kb, &sigfd, uevents.as_ref(), &timer, &mut control, &mut backlight);
+            let (outcome, stop) = launch(&entry, &mut app, dirs.as_ref(), &mut kb, &sigfd, &mut power, &timer, &mut control, &mut backlight);
             kb.rescan();
             if let Err(e) = kb.grab(true) {
                 eprintln!("pupinui: keyboard grab: {e}");
@@ -305,22 +300,10 @@ pub fn run() -> io::Result<()> {
             continue;
         }
         if let Some(p) = app.power.take() {
-            match PowerJob::start(p, false, now).or_else(|_| PowerJob::start(p, true, now)) {
-                Ok(j) => power_job = Some(j),
-                Err(e) => {
-                    app.power_failed(&e, now);
-                    continue;
-                }
+            for n in power.request(p, now) {
+                app.power_news(n, now);
             }
-        }
-        if let Some(job) = power_job.take() {
-            match job.progress(now) {
-                Ok(j) => power_job = j,
-                Err(e) => {
-                    app.power_failed(&e, now);
-                    continue;
-                }
-            }
+            continue;
         }
         if let Some(c) = control.as_mut() {
             if app.mirror && !c.has_clients() {
@@ -332,7 +315,7 @@ pub fn run() -> io::Result<()> {
                 last_state = Some(st);
             }
         }
-        let next = [app.next_deadline(now), kb.repeat_at(), power_job.as_ref().map(|j| j.deadline), link.retry_at()].into_iter().flatten().min();
+        let next = [app.next_deadline(now), kb.repeat_at(), power.retry_at(), link.retry_at()].into_iter().flatten().min();
         timer.arm(next, now);
         let mut fds = vec![
             pfd(Some(kb.as_raw_fd())),
@@ -344,6 +327,7 @@ pub fn run() -> io::Result<()> {
             pfd(link.fds()[0]),
             pfd(link.fds()[1]),
             pfd(app.term_fd()),
+            pfd(power.fd()),
         ];
         let ctl_at = fds.len();
         fds.extend(control.iter().flat_map(|c| c.fds()).map(|f| pfd(Some(f))));
@@ -410,15 +394,12 @@ pub fn run() -> io::Result<()> {
                 app.on_change(c, now);
             }
         }
-        if ready(4)
-            && let Some(u) = uevents.as_ref()
-        {
-            let (power, input) = uevents_about(u);
-            if power {
-                app.battery_check(now);
-            }
-            if input {
-                kb.rescan();
+        if ready(4) && uevents.as_ref().is_some_and(input_uevents) {
+            kb.rescan();
+        }
+        if ready(9) || power.retry_at().is_some_and(|t| t <= now) {
+            for n in power.poll(now) {
+                app.power_news(n, now);
             }
         }
         if ready(6) || ready(7) || link.retry_at().is_some_and(|t| t <= now) {
@@ -457,11 +438,11 @@ fn signal_group(group: i32, sig: i32) -> bool {
     unsafe { libc::kill(-group, sig) == 0 }
 }
 
-/// Runs `entry` with the keyboard released and waits for it, still watching the battery. The
-/// app gets SIGTERM, then SIGKILL [`KILL_AFTER`] later, when pupinUI is asked to stop or the
-/// battery is empty. True when pupinUI should stop.
+/// Runs `entry` with the keyboard released and waits for it, still following the power
+/// engine. The app gets SIGTERM, then SIGKILL [`KILL_AFTER`] later, when pupinUI is asked to
+/// stop, the battery is empty or the device shuts down. True when pupinUI should stop.
 #[allow(clippy::too_many_arguments)]
-fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Keyboard, sigfd: &OwnedFd, uevents: Option<&OwnedFd>, timer: &Timer, control: &mut Option<Control>, backlight: &mut Option<Backlight>) -> (io::Result<ExitStatus>, bool) {
+fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Keyboard, sigfd: &OwnedFd, power: &mut PowerLink, timer: &Timer, control: &mut Option<Control>, backlight: &mut Option<Backlight>) -> (io::Result<ExitStatus>, bool) {
     if let Err(e) = kb.grab(false) {
         eprintln!("pupinui: keyboard release: {e}");
     }
@@ -475,7 +456,6 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
     let group = child.id() as i32;
     let (mut quit, mut stopping) = (false, false);
     let mut kill_at = None;
-    let mut read_at = Instant::now() + BATTERY_POLL;
     let mut last_esc: Option<Instant> = None;
     let mut local_esc: Option<Instant> = None;
     let status = loop {
@@ -489,8 +469,8 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
             signal_group(group, libc::SIGKILL);
             kill_at = None;
         }
-        timer.arm(earliest(kill_at, earliest(Some(read_at), app.battery_deadline())), now);
-        let mut fds = vec![pfd(Some(sigfd.as_raw_fd())), pfd(Some(timer.0.as_raw_fd())), pfd(uevents.map(|u| u.as_raw_fd())), pfd(Some(kb.as_raw_fd()))];
+        timer.arm(earliest(kill_at, power.retry_at()), now);
+        let mut fds = vec![pfd(Some(sigfd.as_raw_fd())), pfd(Some(timer.0.as_raw_fd())), pfd(power.fd()), pfd(Some(kb.as_raw_fd()))];
         fds.extend(control.iter().flat_map(|c| c.fds()).map(|f| pfd(Some(f))));
         poll(&mut fds);
         let now = Instant::now();
@@ -546,11 +526,11 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
                 last_esc = Some(now);
             }
         }
-        let power = fds[2].revents != 0 && uevents.is_some_and(|u| uevents_about(u).0);
-        if power || now >= read_at || app.battery_deadline().is_some_and(|t| now >= t) {
-            read_at = now + BATTERY_POLL;
-            app.battery_check(now);
-            stop |= app.counting();
+        if fds[2].revents != 0 || power.retry_at().is_some_and(|t| now >= t) {
+            for n in power.poll(now) {
+                app.power_news(n, now);
+            }
+            stop |= app.counting() || app.stopping();
         }
         if stop && !stopping {
             stopping = true;
@@ -652,86 +632,14 @@ fn end_group(group: i32) {
     signal_group(group, libc::SIGKILL);
 }
 
-/// `systemctl poweroff|reboot`, then the same through `sudo -n`, each given [`POWER_WAIT`].
-struct PowerJob {
-    power: Power,
-    sudo: bool,
-    child: Child,
-    deadline: Instant,
-}
-
-impl PowerJob {
-    /// A reboot on pupinOS goes through `kernel-trial`, which boots a newly installed kernel
-    /// once with tryboot, or reboots plainly.
-    fn start(power: Power, sudo: bool, now: Instant) -> io::Result<PowerJob> {
-        let verb = if power == Power::Off { "poweroff" } else { "reboot" };
-        let trial = power == Power::Reboot && std::path::Path::new(KERNEL_TRIAL).exists();
-        let sudo = sudo || trial;
-        let mut c = if sudo { Command::new("sudo") } else { Command::new("systemctl") };
-        if trial {
-            c.args(["-n", KERNEL_TRIAL, "reboot"]);
-        } else {
-            if sudo {
-                c.args(["-n", "systemctl"]);
-            }
-            c.args(["--no-ask-password", "--no-block", verb]);
-        }
-        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        registry::reset_signals(&mut c);
-        Ok(PowerJob { power, sudo, child: c.spawn()?, deadline: now + if trial { TRIAL_WAIT } else { POWER_WAIT } })
-    }
-
-    /// Ok(None) once the request went through, Ok(Some) while waiting, Err when it failed.
-    fn progress(mut self, now: Instant) -> io::Result<Option<PowerJob>> {
-        let failure = match self.child.try_wait() {
-            Ok(Some(s)) if s.success() => return Ok(None),
-            Ok(Some(s)) => format!("systemctl {s}"),
-            Ok(None) if now < self.deadline => return Ok(Some(self)),
-            Ok(None) => {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                "systemctl did not answer".to_string()
-            }
-            Err(e) => e.to_string(),
-        };
-        if self.sudo {
-            return Err(io::Error::other(failure));
-        }
-        PowerJob::start(self.power, true, now).map(Some).map_err(|_| io::Error::other(failure))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn job(cmd: &str, deadline: Instant) -> PowerJob {
-        let child = Command::new("sh").args(["-c", cmd]).stdout(Stdio::null()).spawn().unwrap();
-        PowerJob { power: Power::Off, sudo: true, child, deadline }
-    }
-
-    #[test]
-    fn power_commands_succeed_fail_or_time_out() {
-        let far = Instant::now() + Duration::from_secs(60);
-        let mut ok = job("exit 0", far);
-        ok.child.wait().unwrap();
-        assert!(matches!(ok.progress(Instant::now()), Ok(None)));
-        let mut bad = job("exit 1", far);
-        bad.child.wait().unwrap();
-        assert!(bad.progress(Instant::now()).is_err());
-        let slow = job("sleep 30", far);
-        let slow = slow.progress(Instant::now()).unwrap().expect("still waiting");
-        let pid = slow.child.id() as i32;
-        let e = slow.progress(far).err().unwrap();
-        assert!(e.to_string().contains("did not answer"));
-        // SAFETY: probing a pid we started and reaped.
-        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "a stuck command is killed");
-    }
-
     #[test]
     fn leftovers_in_the_app_group_are_killed() {
         use std::os::unix::process::CommandExt;
-        let mut leader = Command::new("sh").args(["-c", "trap '' TERM; sleep 30 & exit 0"]).process_group(0).spawn().unwrap();
+        let mut leader = std::process::Command::new("sh").args(["-c", "trap '' TERM; sleep 30 & exit 0"]).process_group(0).spawn().unwrap();
         let group = leader.id() as i32;
         leader.wait().unwrap();
         assert!(signal_group(group, 0), "the sleep is still in the group");

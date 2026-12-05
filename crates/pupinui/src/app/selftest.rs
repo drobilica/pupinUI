@@ -105,7 +105,7 @@ impl App {
     fn st_keys_done(&mut self, c: Check, now: Instant) {
         self.last_esc = None;
         self.set_result(st::KEYS, c);
-        self.set_result(st::BATTERY, st::battery(self.probe.battery().as_ref()));
+        self.set_result(st::BATTERY, st::battery(self.battery()));
         self.st_sound(now);
     }
 

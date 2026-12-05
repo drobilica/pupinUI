@@ -2,6 +2,7 @@
 
 use crate::adb;
 use crate::app::{self, App, Config, FakeProbe, Light};
+use crate::power_link::PowerNews;
 use crate::registry::{self, Source};
 use crate::settings::{self, Settings};
 use crate::status::{self, Dirs, Watcher};
@@ -45,6 +46,7 @@ pub fn run() -> Result<(), String> {
         wake: crate::jobs::no_wake(),
     };
     let mut app = App::new(config, now);
+    app.power_news(PowerNews::State(app::sample_power()), now);
     let mut bridge = if bridge_on {
         let port = std::env::var("PUPINUI_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(crate::BRIDGE_PORT);
         let s = pupin_ui::bridge::token(&cfg).and_then(|t| pupin_ui::bridge::Server::start(("127.0.0.1", port), crate::BRIDGE_MAGIC, t, || {})).map_err(|e| format!("bridge: {e}"))?;

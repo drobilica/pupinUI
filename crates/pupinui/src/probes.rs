@@ -1,4 +1,4 @@
-//! What the system is doing: Wi-Fi (nl80211), Bluetooth (HCI), battery, memory, disk.
+//! What the system is doing: Wi-Fi (nl80211), Bluetooth (HCI), memory, disk.
 //! Each call is a few syscalls; nothing here runs on its own.
 
 use pupin_ui::sysfs;
@@ -188,10 +188,6 @@ pub fn bt() -> Bt {
         0 => Bt::On,
         n => Bt::Connected(n as usize),
     }
-}
-
-pub fn battery() -> Option<pupin_ui::power::Battery> {
-    pupin_ui::power::battery()
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

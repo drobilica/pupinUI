@@ -16,7 +16,8 @@ use crate::{clock, text};
 use pupin_ui::font::fonts;
 use pupin_ui::gfx::{Canvas, Rgb, W};
 use pupin_ui::image::Image;
-use pupin_ui::power::Battery;
+use crate::power_link::PowerNews;
+use pupin_engine::api::power::{Battery, Shutdown, State as PowerState};
 use pupin_ui::theme::{THEMES, Theme};
 use pupin_ui::ui::{self, BACK, CELL_H, IN_H, IN_W, IN_X, IN_Y, PAD, Row, Soft, Status, Tone, danger, soft};
 use pupin_ui::Key;
@@ -33,20 +34,12 @@ pub const OFF_AFTER_DIM: Duration = Duration::from_secs(10);
 pub const TOAST: Duration = Duration::from_secs(2);
 pub const DOUBLE_ESC: Duration = Duration::from_millis(400);
 pub const TOAST_ERROR: Duration = Duration::from_secs(4);
-pub const LOW_PCT: u8 = 15;
-/// The low-battery warning comes back only after charging or above this.
-pub const LOW_REARM_PCT: u8 = 18;
-pub const CRITICAL_PCT: u8 = 3;
-/// A critical reading counts once a second one agrees this much later.
-pub const CRITICAL_CONFIRM: Duration = Duration::from_secs(5);
-/// A gauge saying empty while the cell is above this is not believed.
-pub const CRITICAL_MAX_MV: u32 = 3700;
-const CRITICAL_REARM_PCT: u8 = CRITICAL_PCT + 3;
 pub const COUNTDOWN: Duration = Duration::from_secs(10);
 /// How often the Updates page reads the helper's state while apt runs.
 const UPD_POLL: Duration = Duration::from_secs(1);
-/// Still running this long after asking for power off: it did not happen.
-pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Still running this long after asking for power off: it did not happen. The power engine
+/// itself gives up sooner; this is for an engine that went away.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(150);
 const MOVE_KEY: Key = Key::Char('\u{10}');
 const ONCE_KEY: Key = Key::Char('\u{11}');
 const ALWAYS_KEY: Key = Key::Char('\u{12}');
@@ -135,7 +128,6 @@ const BUILTIN_TERMINAL: &str = ":terminal";
 /// The machine's state, read by the host: real sysfs and netlink on the device, made up in
 /// the simulator and tests.
 pub trait Probe {
-    fn battery(&self) -> Option<Battery>;
     fn wifi(&self) -> Wifi;
     fn bt(&self) -> Bt;
     fn about(&self) -> About;
@@ -144,9 +136,6 @@ pub trait Probe {
 pub struct RealProbe;
 
 impl Probe for RealProbe {
-    fn battery(&self) -> Option<Battery> {
-        crate::probes::battery()
-    }
     fn wifi(&self) -> Wifi {
         crate::probes::wifi()
     }
@@ -161,7 +150,6 @@ impl Probe for RealProbe {
 /// Fixed answers for the simulator and tests.
 #[derive(Clone)]
 pub struct FakeProbe {
-    pub battery: Option<Battery>,
     pub wifi: Wifi,
     pub bt: Bt,
 }
@@ -169,7 +157,6 @@ pub struct FakeProbe {
 impl Default for FakeProbe {
     fn default() -> Self {
         FakeProbe {
-            battery: Some(Battery { pct: 66, status: "Discharging".into(), voltage_mv: Some(3850), current_ma: Some(-210), temp_c10: Some(312), cycles: Some(6), supply_online: false }),
             wifi: Wifi::Connected("home-ap".into()),
             bt: Bt::Connected(1),
         }
@@ -177,9 +164,6 @@ impl Default for FakeProbe {
 }
 
 impl Probe for std::rc::Rc<RefCell<FakeProbe>> {
-    fn battery(&self) -> Option<Battery> {
-        self.borrow().battery.clone()
-    }
     fn wifi(&self) -> Wifi {
         self.borrow().wifi.clone()
     }
@@ -189,6 +173,12 @@ impl Probe for std::rc::Rc<RefCell<FakeProbe>> {
     fn about(&self) -> About {
         About { model: "Simulator".into(), kernel: "6.18.39".into(), mem_free: "259 MB of 446 MB".into(), disk_free: "21 GB of 29 GB".into(), uptime: "1h 6m".into() }
     }
+}
+
+/// What the power engine says about a typical battery, for the simulator and tests.
+pub fn sample_power() -> PowerState {
+    let battery = Battery { pct: 66, status: "Discharging".into(), voltage_mv: Some(3850), current_ma: Some(-210), temp_c10: Some(312), cycles: Some(6), supply_online: false };
+    PowerState { battery: Some(battery), ..Default::default() }
 }
 
 pub struct App {
@@ -218,14 +208,13 @@ pub struct App {
     minute_at: Instant,
     clock: String,
     probe: Box<dyn Probe>,
-    battery: Option<Battery>,
+    power_state: Option<PowerState>,
     wifi: Wifi,
     bt: Bt,
     about: About,
     low_warned: bool,
-    critical_seen: Option<Instant>,
-    /// A critical power off was already asked for; cleared by a charger or a fuller battery.
-    critical_latched: bool,
+    /// The empty-battery power off was already asked for; cleared once no longer empty.
+    empty_latched: bool,
     in_app: bool,
     adb: Option<Box<dyn Adb>>,
     megalink: Option<Box<dyn crate::megalink::Megalink>>,
@@ -346,13 +335,12 @@ impl App {
             minute_at: now,
             clock: String::new(),
             probe: cfg.probe,
-            battery: None,
+            power_state: None,
             wifi: Wifi::None,
             bt: Bt::None,
             about: About::default(),
             low_warned: false,
-            critical_seen: None,
-            critical_latched: false,
+            empty_latched: false,
             in_app: false,
             adb: cfg.adb,
             megalink: cfg.megalink,
@@ -1007,53 +995,76 @@ impl App {
         self.minute_at = now + Duration::from_secs(clock::to_next_minute(&t));
         self.wifi = self.probe.wifi();
         self.bt = self.probe.bt();
-        self.battery_check(now);
+        self.battery_alarms(now);
         self.dirty = true;
     }
 
-    /// The fuel gauge changed (a uevent), a minute passed or a check fell due: re-read it,
-    /// warn when low, and count down to power off when empty. Empty means two readings
-    /// [`CRITICAL_CONFIRM`] apart, no external power, and a cell voltage that agrees.
-    pub fn battery_check(&mut self, now: Instant) {
-        let b = self.probe.battery();
-        if b != self.battery {
+    pub fn battery(&self) -> Option<&Battery> {
+        self.power_state.as_ref().and_then(|s| s.battery.as_ref())
+    }
+
+    /// News from the power engine: the battery, its alarms, a shutdown starting or failing.
+    pub fn power_news(&mut self, news: PowerNews, now: Instant) {
+        match news {
+            PowerNews::Reconnected(state) => {
+                if self.stopping() && state.shutdown == Shutdown::None as i32 {
+                    self.power_failed(&text::POWER_NO_ANSWER, now);
+                }
+                self.set_power_state(Some(state), now);
+            }
+            PowerNews::State(state) => self.set_power_state(Some(state), now),
+            PowerNews::Unreachable => self.set_power_state(None, now),
+            PowerNews::ShutdownFailed(why) => self.power_failed(&why, now),
+        }
+    }
+
+    fn set_power_state(&mut self, state: Option<PowerState>, now: Instant) {
+        if state != self.power_state {
             self.dirty = true;
         }
-        self.battery = b;
-        ui::set_battery(self.battery.as_ref().map(|b| b.pct), self.battery.as_ref().is_some_and(|b| b.charging()));
-        let Some(b) = self.battery.clone() else {
-            self.critical_seen = None;
-            return self.cancel_countdown();
+        self.power_state = state;
+        let battery = self.battery();
+        ui::set_battery(battery.map(|b| b.pct.min(100) as u8), battery.is_some_and(|b| b.charging()));
+        self.show_shutdown(now);
+        self.battery_alarms(now);
+    }
+
+    /// A power off or reboot that someone else asked the engine for shows here too.
+    fn show_shutdown(&mut self, now: Instant) {
+        let power = match self.power_state.as_ref().map(|s| Shutdown::try_from(s.shutdown)) {
+            Some(Ok(Shutdown::PowerOff)) => Power::Off,
+            Some(Ok(Shutdown::Reboot)) => Power::Reboot,
+            _ => return,
         };
-        let external = b.external_power();
-        if external || b.pct >= LOW_REARM_PCT {
+        if !self.stopping() {
+            self.help = false;
+            self.stack.push(Screen::Stopping { power, since: now });
+            self.set_light(Light::On, now);
+        }
+    }
+
+    /// Warns when low and counts down to power off when empty, as the engine judges it. With
+    /// the engine out of reach nothing changes.
+    fn battery_alarms(&mut self, now: Instant) {
+        let Some((low, empty)) = self.power_state.as_ref().map(|s| (s.low, s.empty)) else { return };
+        if !low {
             self.low_warned = false;
-        } else if b.pct <= LOW_PCT && !self.low_warned && self.light != Light::Off && !self.in_app {
+        } else if !self.low_warned && self.light != Light::Off && !self.in_app {
             self.low_warned = true;
-            self.toast(text::battery_low(b.pct), true, now);
+            let pct = self.battery().map_or(0, |b| b.pct);
+            self.toast(text::battery_low(pct), true, now);
         }
-        if external || b.pct >= CRITICAL_REARM_PCT {
-            self.critical_latched = false;
-        }
-        let empty = !external && b.pct <= CRITICAL_PCT && b.voltage_mv.is_none_or(|v| v < CRITICAL_MAX_MV);
         if !empty {
-            self.critical_seen = None;
+            self.empty_latched = false;
             return self.cancel_countdown();
         }
-        if self.counting() || self.critical_latched || self.power.is_some() || self.stopping() {
+        if self.counting() || self.empty_latched || self.power.is_some() || self.stopping() {
             return;
         }
-        match self.critical_seen {
-            None => self.critical_seen = Some(now),
-            Some(t) if now >= t + CRITICAL_CONFIRM => {
-                self.critical_seen = None;
-                self.help = false;
-                self.stack.push(Screen::Countdown { until: now + COUNTDOWN });
-                self.set_light(Light::On, now);
-                self.last_activity = now;
-            }
-            Some(_) => {}
-        }
+        self.help = false;
+        self.stack.push(Screen::Countdown { until: now + COUNTDOWN });
+        self.set_light(Light::On, now);
+        self.last_activity = now;
     }
 
     fn cancel_countdown(&mut self) {
@@ -1063,13 +1074,9 @@ impl App {
         }
     }
 
-    fn stopping(&self) -> bool {
+    /// A power off or reboot is under way.
+    pub fn stopping(&self) -> bool {
         self.stack.iter().any(|s| matches!(s, Screen::Stopping { .. }))
-    }
-
-    /// When the gauge must be read again to confirm an empty battery, screen on or off.
-    pub fn battery_deadline(&self) -> Option<Instant> {
-        self.critical_seen.map(|t| t + CRITICAL_CONFIRM)
     }
 
     /// Turns megaLink mirror mode on or off. True when it changed.
@@ -1207,7 +1214,6 @@ impl App {
         if let Some(Screen::Stopping { since, .. }) = self.stack.last() {
             d.push(*since + STOP_TIMEOUT);
         }
-        d.extend(self.battery_deadline());
         if self.light != Light::Off && self.upd_page_open() && self.upd.busy() {
             d.push(self.upd_poll.unwrap_or(now));
         }
@@ -1239,14 +1245,10 @@ impl App {
             self.toast = None;
             self.dirty = true;
         }
-        if self.battery_deadline().is_some_and(|t| now >= t) {
-            self.battery_check(now);
-        }
         if let Some(&Screen::Countdown { until }) = self.stack.last() {
             self.dirty = true;
-            self.battery_check(now);
-            if self.counting() && now >= until {
-                self.critical_latched = true;
+            if now >= until {
+                self.empty_latched = true;
                 self.request_power(Power::Off, now);
             }
         }
@@ -1831,7 +1833,7 @@ impl App {
             Wifi::Connected(s) => s.clone(),
             _ => text::OFFLINE.into(),
         };
-        match &self.battery {
+        match self.battery() {
             Some(b) => format!("{}% {net}", b.pct),
             None => net,
         }
@@ -1910,7 +1912,7 @@ impl App {
     fn category_detail(&self, page: Page) -> (String, Tone) {
         match page {
             Page::Display => (self.theme().name.into(), Tone::Dim),
-            Page::Battery => (self.battery.as_ref().map(|b| format!("{}%", b.pct)).unwrap_or_default(), Tone::Live),
+            Page::Battery => (self.battery().map(|b| format!("{}%", b.pct)).unwrap_or_default(), Tone::Live),
             Page::Power => (String::new(), Tone::Dim),
             Page::About => (concat!("v", env!("CARGO_PKG_VERSION")).into(), Tone::Dim),
             Page::Ports => match (0..PORTS.len()).filter(|&i| self.port_on(i) == Some(true)).count() {
@@ -1988,7 +1990,7 @@ impl App {
                 let rows: Vec<Row> = POWER_ROWS.iter().map(|l| Row { label: l, right: "", right_tone: Tone::Dim }).collect();
                 ui::list(c, th, IN_X, IN_Y, IN_W, rows.len(), &rows, sel);
             }
-            Page::Battery => match &self.battery {
+            Page::Battery => match self.battery() {
                 None => ui::message(c, th, IN_Y, text::NO_BATTERY, &[]),
                 Some(b) => {
                     let mut rows = vec![(text::LEVEL, format!("{}%", b.pct)), (text::STATE, b.status.clone())];
@@ -2247,7 +2249,7 @@ impl App {
         big.draw(c, (W - big.width(&self.clock)) / 2, 36, &self.clock, th.hero);
         let date = clock::date(&clock::now(), &clock::time_locale());
         ui::center_line(c, 80, &date, th.text);
-        if let Some(b) = &self.battery {
+        if let Some(b) = self.battery() {
             ui::center_line(c, 80 + CELL_H, &format!("{}%", b.pct), th.dim);
         }
         ui::center_line(c, 146, text::UNLOCK_HINT, th.dim);
@@ -2406,7 +2408,9 @@ mod tests {
             key_positions: false,
             wake: crate::jobs::no_wake(),
         };
-        T { app: App::new(cfg, t0), probe, root, t0 }
+        let mut app = App::new(cfg, t0);
+        app.power_news(PowerNews::State(sample_power()), t0);
+        T { app, probe, root, t0 }
     }
 
     fn names(app: &App) -> Vec<&str> {
@@ -2541,8 +2545,9 @@ mod tests {
         assert_eq!(t.app.top(), Screen::Home, "a key while dimmed only brightens");
     }
 
-    fn set_battery(t: &T, pct: u8, status: &str, mv: Option<u32>) {
-        t.probe.borrow_mut().battery = Some(Battery { pct, status: status.into(), voltage_mv: mv, ..Default::default() });
+    fn power(t: &mut T, pct: u32, low: bool, empty: bool, at: Instant) {
+        let battery = Battery { pct, status: "Discharging".into(), ..Default::default() };
+        t.app.power_news(PowerNews::State(PowerState { battery: Some(battery), low, empty, shutdown: Shutdown::None as i32 }), at);
     }
 
     fn low_toast(t: &T) -> bool {
@@ -2550,80 +2555,56 @@ mod tests {
     }
 
     #[test]
-    fn the_low_warning_comes_back_only_after_charging_or_above_eighteen() {
+    fn the_low_warning_shows_once_per_low_spell() {
         let mut t = setup("low", &[]);
         let t0 = t.t0;
-        set_battery(&t, 14, "Discharging", None);
-        t.app.battery_check(t0);
+        power(&mut t, 14, true, false, t0);
         assert!(low_toast(&t));
-        for pct in [16, 14, 17, 15] {
-            t.app.toast = None;
-            set_battery(&t, pct, "Discharging", None);
-            t.app.battery_check(t0);
-            assert!(!low_toast(&t), "{pct}%: no second warning");
-        }
-        set_battery(&t, 19, "Discharging", None);
-        t.app.battery_check(t0);
-        set_battery(&t, 15, "Discharging", None);
-        t.app.battery_check(t0);
-        assert!(low_toast(&t), "above 18% re-arms it");
         t.app.toast = None;
-        set_battery(&t, 15, "Not charging", None);
-        t.app.battery_check(t0);
-        set_battery(&t, 14, "Discharging", None);
-        t.app.battery_check(t0);
-        assert!(low_toast(&t), "external power re-arms it");
+        power(&mut t, 13, true, false, t0);
+        assert!(!low_toast(&t), "no second warning");
+        power(&mut t, 19, false, false, t0);
+        power(&mut t, 15, true, false, t0);
+        assert!(low_toast(&t), "a new low spell warns again");
     }
 
     #[test]
-    fn empty_needs_two_readings_and_a_voltage_that_agrees() {
+    fn the_low_warning_waits_for_the_screen() {
+        let mut t = setup("lowoff", &[]);
+        let t0 = t.t0;
+        t.app.light = Light::Off;
+        power(&mut t, 14, true, false, t0);
+        assert!(!low_toast(&t));
+        t.app.key(Key::Right, t0);
+        t.app.tick(t0 + Duration::from_secs(61));
+        assert!(low_toast(&t), "shown with the next minute once the screen is on");
+    }
+
+    #[test]
+    fn empty_counts_down_then_powers_off() {
         let mut t = setup("empty", &[]);
         let t0 = t.t0;
         t.app.light = Light::Off;
-        set_battery(&t, 3, "Discharging", Some(3400));
-        t.app.battery_check(t0);
-        assert!(!t.app.counting(), "one reading is not enough");
-        assert_eq!(t.app.next_deadline(t0), Some(t0 + CRITICAL_CONFIRM), "the second reading is scheduled with the screen off");
-        set_battery(&t, 9, "Discharging", Some(3600));
-        t.app.tick(t0 + CRITICAL_CONFIRM);
-        assert!(!t.app.counting(), "a glitch is forgotten");
-        set_battery(&t, 2, "Discharging", Some(3950));
-        t.app.battery_check(t0 + Duration::from_secs(10));
-        t.app.tick(t0 + Duration::from_secs(20));
-        assert!(!t.app.counting(), "a full cell voltage overrules the gauge");
-        set_battery(&t, 3, "Discharging", Some(3400));
-        let t1 = t0 + Duration::from_secs(30);
-        t.app.battery_check(t1);
-        t.app.tick(t1 + CRITICAL_CONFIRM);
+        power(&mut t, 3, true, true, t0);
         assert!(t.app.counting());
         assert_eq!(t.app.light, Light::On, "the countdown turns the screen on");
         assert!(screen_text(&t.app).contains("Power off in"));
-        let t2 = t1 + CRITICAL_CONFIRM;
-        t.app.key(Key::Esc, t2);
-        t.app.tick(t2 + Duration::from_secs(9));
+        t.app.key(Key::Esc, t0);
+        t.app.tick(t0 + Duration::from_secs(9));
         assert_eq!(t.app.power, None);
-        t.app.tick(t2 + COUNTDOWN);
+        t.app.tick(t0 + COUNTDOWN);
         assert_eq!(t.app.power, Some(Power::Off));
     }
 
     #[test]
-    fn the_countdown_stops_when_the_gauge_recovers_or_a_charger_appears() {
+    fn the_countdown_stops_once_no_longer_empty() {
         let mut t = setup("charge", &[]);
         let t0 = t.t0;
-        set_battery(&t, 2, "Discharging", None);
-        t.app.battery_check(t0);
-        t.app.tick(t0 + CRITICAL_CONFIRM);
+        power(&mut t, 2, true, true, t0);
         assert!(t.app.counting());
-        t.probe.borrow_mut().battery.as_mut().unwrap().supply_online = true;
-        t.app.tick(t0 + CRITICAL_CONFIRM + Duration::from_secs(1));
-        assert!(!t.app.counting(), "re-read every second: USB online cancels");
-        t.probe.borrow_mut().battery.as_mut().unwrap().supply_online = false;
-        t.app.battery_check(t0 + Duration::from_secs(20));
-        t.app.tick(t0 + Duration::from_secs(25));
-        assert!(t.app.counting());
-        set_battery(&t, 5, "Discharging", None);
-        t.app.tick(t0 + Duration::from_secs(25) + COUNTDOWN);
-        assert!(!t.app.counting(), "read again right before powering off");
+        power(&mut t, 2, false, false, t0 + Duration::from_secs(1));
+        assert!(!t.app.counting());
+        t.app.tick(t0 + COUNTDOWN);
         assert_eq!(t.app.power, None);
     }
 
@@ -2631,26 +2612,33 @@ mod tests {
     fn a_failed_power_off_does_not_loop_or_keep_the_screen_on() {
         let mut t = setup("failed", &[]);
         let t0 = t.t0;
-        set_battery(&t, 3, "Discharging", None);
-        t.app.battery_check(t0);
-        t.app.tick(t0 + CRITICAL_CONFIRM);
-        let t1 = t0 + CRITICAL_CONFIRM + COUNTDOWN;
+        power(&mut t, 3, true, true, t0);
+        let t1 = t0 + COUNTDOWN;
         t.app.tick(t1);
         assert_eq!(t.app.power.take(), Some(Power::Off));
-        t.app.power_failed(&"denied", t1);
+        t.app.power_news(PowerNews::ShutdownFailed("denied".into()), t1);
         assert_eq!(t.app.top(), Screen::Home);
         for s in [60, 120, 180] {
-            t.app.battery_check(t1 + Duration::from_secs(s));
+            power(&mut t, 3, true, true, t1 + Duration::from_secs(s));
             t.app.tick(t1 + Duration::from_secs(s));
         }
         assert!(!t.app.counting(), "no second countdown while still empty");
         assert_eq!(t.app.light, Light::Off, "the screen goes off as usual");
-        set_battery(&t, 7, "Discharging", None);
-        t.app.battery_check(t1 + Duration::from_secs(200));
-        set_battery(&t, 3, "Discharging", None);
-        t.app.battery_check(t1 + Duration::from_secs(300));
-        t.app.tick(t1 + Duration::from_secs(305));
-        assert!(t.app.counting(), "a fuller reading re-arms it");
+        power(&mut t, 7, true, false, t1 + Duration::from_secs(200));
+        power(&mut t, 3, true, true, t1 + Duration::from_secs(300));
+        assert!(t.app.counting(), "empty again after it was not re-arms it");
+    }
+
+    #[test]
+    fn a_shutdown_asked_for_elsewhere_shows_here() {
+        let mut t = setup("remote", &[]);
+        let t0 = t.t0;
+        let state = PowerState { battery: None, low: false, empty: false, shutdown: Shutdown::Reboot as i32 };
+        t.app.power_news(PowerNews::State(state), t0);
+        assert_eq!(t.app.top(), Screen::Stopping { power: Power::Reboot, since: t0 });
+        assert_eq!(t.app.power, None, "the engine is already on it");
+        t.app.power_news(PowerNews::ShutdownFailed("no".into()), t0);
+        assert_eq!(t.app.top(), Screen::Home);
     }
 
     #[test]
@@ -2709,11 +2697,9 @@ mod tests {
         let mut t = setup("lockcount", &[]);
         let t0 = t.t0;
         t.app.key(Key::Lock, t0);
-        set_battery(&t, 2, "Discharging", None);
-        t.app.battery_check(t0);
-        t.app.tick(t0 + CRITICAL_CONFIRM);
+        power(&mut t, 2, true, true, t0);
         assert!(t.app.counting());
-        t.app.key(Key::Lock, t0 + CRITICAL_CONFIRM);
+        t.app.key(Key::Lock, t0 + Duration::from_secs(1));
         assert!(t.app.counting(), "Tab neither hides nor stalls the countdown");
         assert!(matches!(t.app.top(), Screen::Countdown { .. }));
     }
@@ -3703,11 +3689,9 @@ mod tests {
         assert!(t.app.prompt().is_none());
         t.app.app_finished("a", Ok(std::os::unix::process::ExitStatusExt::from_raw(0)), t0);
         assert!(screen_text(&t.app).contains("Allow USB debugging?"));
-        set_battery(&t, 2, "Discharging", None);
-        t.app.battery_check(t0);
-        t.app.tick(t0 + CRITICAL_CONFIRM);
+        power(&mut t, 2, true, true, t0);
         assert!(screen_text(&t.app).contains("Power off in"), "the countdown comes first");
-        t.app.key(Key::Esc, t0 + CRITICAL_CONFIRM);
+        t.app.key(Key::Esc, t0 + Duration::from_secs(1));
         assert!(t.app.adb_replies.is_empty());
     }
 
@@ -4048,7 +4032,7 @@ mod tests {
     fn without_a_player_or_ir_those_steps_are_skipped() {
         let mut t = setup("selftestnohw", &["A"]);
         let now = t.t0;
-        t.probe.borrow_mut().battery = None;
+        t.app.power_news(PowerNews::Unreachable, now);
         t.probe.borrow_mut().wifi = Wifi::None;
         start_selftest(&mut t, now);
         t.app.key(Key::Esc, now);

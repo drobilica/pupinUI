@@ -13,6 +13,7 @@ mod device;
 mod home;
 mod jobs;
 mod megalink;
+mod power_link;
 mod probes;
 mod registry;
 mod selftest;
