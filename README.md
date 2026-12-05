@@ -35,8 +35,8 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 | Settings | Wi-Fi, Bluetooth (including headphones), brightness, screen-off timer, Wi-Fi off after idle, sound, battery, Ext/Grove 5V (off at boot), Updates, About with a self-test, USB debugging, megaLink, reset settings, power off and reboot |
 | Terminal | a 40x9 shell on the device keyboard |
 
-Settings talks to NetworkManager, BlueZ and PipeWire through `nmcli`, `bluetoothctl` and
-`wpctl`; Updates uses apt.
+Settings talks to pupinOS's engines for the battery, display and Wi-Fi, to BlueZ and PipeWire
+through `bluetoothctl` and `wpctl`; Updates uses apt.
 
 ## Later
 
@@ -145,12 +145,11 @@ requests in order, each with a time limit, and wakes the main loop when it is do
 *Settings → Wi-Fi* turns Wi-Fi on and off, shows the current network with its signal and
 address, and lists the networks nearby (*Scan*, key 6, looks again). Enter connects: saved
 and open networks at once, others after typing the password (every key types, numbers too;
-Esc cancels; the password goes to `nmcli --ask` on stdin). 802.1X networks are not
-supported yet. *Forget* deletes a saved network after a confirmation. It runs `nmcli -t`
-(`radio wifi`, `device`, `device wifi list`, `connection show`, `device wifi connect`,
-`connection up`, `connection delete`) as the user, so polkit must allow it the
-NetworkManager actions. Without `nmcli` the page says *not available*. `$PUPINUI_NMCLI` overrides
-the command; the simulator uses `samples/fake-nmcli`.
+Esc cancels). 802.1X networks are not supported yet. *Forget* deletes a saved network after
+a confirmation. The page is a client of pupinOS's Wi-Fi engine, which also turns Wi-Fi off a
+while after the screen goes off (*Settings → Display → Wi-Fi off*) and back on with it, so
+`megalink wifi …` changes show here too. Without the engine the page says *not available*;
+the simulator answers with sample networks.
 
 ## Bluetooth
 
@@ -261,10 +260,9 @@ echo "18°C 54%" > "$PUPINUI_STATUS_DIR/.weather.tmp" && mv "$PUPINUI_STATUS_DIR
 ## Settings file
 
 `~/.config/pupinui/settings.txt` (or `$XDG_CONFIG_HOME/pupinui`, or `$PUPINUI_CONFIG`),
-one `key: value` per line: `home` (`grid`/`carousel`), `wifi_idle` (seconds after the screen
-goes off until Wi-Fi turns off, 0 = never), `order`, `bridge` (`on`/`off`). `key_clicks` is
-unused. `theme`, `brightness` and `screen_off` from older versions are handed to the display
-engine once.
+one `key: value` per line: `home` (`grid`/`carousel`), `order`, `bridge` (`on`/`off`).
+`key_clicks` is unused. `theme`, `brightness`, `screen_off` and `wifi_idle` from older versions
+are handed to the display and Wi-Fi engines once.
 
 ## Building
 

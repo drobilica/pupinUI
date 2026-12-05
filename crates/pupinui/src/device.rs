@@ -7,6 +7,7 @@ use crate::app::{self, App, Config, Light, RealProbe};
 use crate::control::Control;
 use crate::display_link::DisplayLink;
 use crate::power_link::PowerLink;
+use crate::wifi_link::WifiLink;
 use crate::registry;
 use crate::settings::{self, Settings};
 use crate::status::{self, Dirs, Watcher};
@@ -193,7 +194,6 @@ pub fn run() -> io::Result<()> {
             megalink: crate::megalink::find().map(|h| Box::new(h) as Box<dyn crate::megalink::Megalink>),
             updates: crate::updates::find().map(|h| Box::new(h) as Box<dyn crate::updates::Updates>),
             sound: crate::sound::find().map(|t| Box::new(t) as Box<dyn crate::sound::Sound>),
-            wifi: crate::wifi::find().map(|t| Box::new(t) as Box<dyn crate::wifi::Backend>),
             bluetooth: crate::bluetooth::find().map(|t| Box::new(t) as Box<dyn crate::bluetooth::Backend>),
             leds: Some("/sys/class/leds".into()),
             selftest: Some(Box::new(crate::selftest::find())),
@@ -222,6 +222,10 @@ pub fn run() -> io::Result<()> {
     let (mut display, news) = DisplayLink::open(now);
     for n in news {
         app.display_news(n, now);
+    }
+    let (mut wifi, news) = WifiLink::open(now);
+    for n in news {
+        app.wifi_news(n, now);
     }
     let mut canvas = Canvas::new();
     let mut lit = app.light;
@@ -253,6 +257,11 @@ pub fn run() -> io::Result<()> {
         for op in std::mem::take(&mut app.display_calls) {
             for n in display.call(op, now) {
                 app.display_news(n, now);
+            }
+        }
+        for op in std::mem::take(&mut app.wifi_calls) {
+            for n in wifi.call(op, now) {
+                app.wifi_news(n, now);
             }
         }
         if app.light != Light::Off && app.needs_draw() {
@@ -319,7 +328,7 @@ pub fn run() -> io::Result<()> {
                 last_state = Some(st);
             }
         }
-        let next = [app.next_deadline(now), kb.repeat_at(), power.retry_at(), display.retry_at(), link.retry_at()].into_iter().flatten().min();
+        let next = [app.next_deadline(now), kb.repeat_at(), power.retry_at(), display.retry_at(), wifi.retry_at(), link.retry_at()].into_iter().flatten().min();
         timer.arm(next, now);
         let mut fds = vec![
             pfd(Some(kb.as_raw_fd())),
@@ -333,6 +342,7 @@ pub fn run() -> io::Result<()> {
             pfd(app.term_fd()),
             pfd(power.fd()),
             pfd(display.fd()),
+            pfd(wifi.fd()),
         ];
         let ctl_at = fds.len();
         fds.extend(control.iter().flat_map(|c| c.fds()).map(|f| pfd(Some(f))));
@@ -410,6 +420,11 @@ pub fn run() -> io::Result<()> {
         if ready(10) || display.retry_at().is_some_and(|t| t <= now) {
             for n in display.poll(now) {
                 app.display_news(n, now);
+            }
+        }
+        if ready(11) || wifi.retry_at().is_some_and(|t| t <= now) {
+            for n in wifi.poll(now) {
+                app.wifi_news(n, now);
             }
         }
         if ready(6) || ready(7) || link.retry_at().is_some_and(|t| t <= now) {

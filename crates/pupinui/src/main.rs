@@ -27,7 +27,7 @@ mod status;
 mod term;
 mod text;
 mod updates;
-mod wifi;
+mod wifi_link;
 
 pub const BRIDGE_PORT: u16 = 7879;
 pub const BRIDGE_MAGIC: &str = "pupinui";

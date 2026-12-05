@@ -3,6 +3,7 @@
 use crate::adb;
 use crate::app::{self, App, Config, FakeProbe, Light};
 use crate::power_link::PowerNews;
+use crate::wifi_link::WifiNews;
 use crate::registry::{self, Source};
 use crate::settings::{self, Settings};
 use crate::status::{self, Dirs, Watcher};
@@ -30,14 +31,12 @@ pub fn run() -> Result<(), String> {
     let helper = adb::Helper::find().unwrap_or_else(|| adb::Helper::at(samples_dir().with_file_name("fake-adb")));
     let updates = crate::updates::find().unwrap_or_else(|| adb::Helper::at(samples_dir().with_file_name("fake-updates")));
     let sound = crate::cmd::Tool::from_env("PUPINUI_WPCTL").unwrap_or_else(|| crate::cmd::Tool::at(samples_dir().with_file_name("fake-wpctl")));
-    let wifi = crate::wifi::Nmcli(crate::cmd::Tool::from_env("PUPINUI_NMCLI").unwrap_or_else(|| crate::cmd::Tool::at(samples_dir().with_file_name("fake-nmcli"))));
     let bluetooth = crate::bluetooth::Bluetoothctl(crate::cmd::Tool::from_env("PUPINUI_BLUETOOTHCTL").unwrap_or_else(|| crate::cmd::Tool::at(samples_dir().with_file_name("fake-bluetoothctl"))));
     let socket = std::env::var_os("PUPINUI_ADB_SOCKET").map_or_else(|| status::runtime_dir().join("adbd"), Into::into);
     let mut link = adb::Link::new(socket);
     let config = Config { settings, settings_path: Some(settings_path), sources, dirs: Some(dirs.clone()), probe: Box::new(probe), adb: Some(Box::new(helper)), updates: Some(Box::new(updates)),
         megalink: Some(Box::new(crate::megalink::find().unwrap_or_else(|| adb::Helper::at(samples_dir().with_file_name("fake-megalink"))))),
         sound: Some(Box::new(sound)),
-        wifi: Some(Box::new(wifi)),
         bluetooth: Some(Box::new(bluetooth)),
         leds: Some(fake_leds()),
         selftest: Some(Box::new(crate::selftest::find())),
@@ -47,6 +46,8 @@ pub fn run() -> Result<(), String> {
     };
     let mut app = App::new(config, now);
     app.power_news(PowerNews::State(app::sample_power()), now);
+    let mut wifi = crate::wifi_link::FakeWifi::default();
+    app.wifi_news(WifiNews::State(wifi.state()), now);
     let mut bridge = if bridge_on {
         let port = std::env::var("PUPINUI_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(crate::BRIDGE_PORT);
         let s = pupin_gfx::bridge::token(&cfg).and_then(|t| pupin_gfx::bridge::Server::start(("127.0.0.1", port), crate::BRIDGE_MAGIC, t, || {})).map_err(|e| format!("bridge: {e}"))?;
@@ -114,6 +115,11 @@ pub fn run() -> Result<(), String> {
             app.power_failed(&"not in the simulator", now);
         }
         app.display_calls.clear();
+        for op in std::mem::take(&mut app.wifi_calls) {
+            for n in wifi.call(op) {
+                app.wifi_news(n, now);
+            }
+        }
         if let Some(b) = &bridge {
             b.publish(&canvas, || app.text_dump(&canvas));
         }

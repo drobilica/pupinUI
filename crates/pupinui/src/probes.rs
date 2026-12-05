@@ -1,8 +1,7 @@
-//! What the system is doing: Wi-Fi (nl80211), Bluetooth (HCI), memory, disk.
+//! What the system is doing: Bluetooth (HCI), memory, disk. Wi-Fi comes from its engine.
 //! Each call is a few syscalls; nothing here runs on its own.
 
 use pupin_gfx::sysfs;
-use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,131 +24,6 @@ fn rfkill_blocked(kind: &str) -> bool {
     sysfs::class("rfkill").iter().any(|r| {
         sysfs::text(r.join("type")).as_deref() == Some(kind) && ["soft", "hard"].iter().any(|f| sysfs::text(r.join(f)).as_deref() == Some("1"))
     })
-}
-
-pub fn wifi() -> Wifi {
-    let Some(dev) = sysfs::class("net").into_iter().find(|d| d.join("wireless").is_dir() || d.join("phy80211").exists()) else {
-        return Wifi::None;
-    };
-    if rfkill_blocked("wlan") {
-        return Wifi::Off;
-    }
-    let up = sysfs::read::<u32>(dev.join("flags")).is_some_and(|f| f & 1 != 0) || sysfs::text(dev.join("operstate")).is_some_and(|s| s != "down");
-    if !up {
-        return Wifi::Off;
-    }
-    match sysfs::read::<u32>(dev.join("ifindex")).and_then(|i| ssid(i).ok().flatten()) {
-        Some(s) => Wifi::Connected(s),
-        None => Wifi::On,
-    }
-}
-
-const NETLINK_GENERIC: i32 = 16;
-const GENL_ID_CTRL: u16 = 0x10;
-const CTRL_CMD_GETFAMILY: u8 = 3;
-const CTRL_ATTR_FAMILY_ID: u16 = 1;
-const CTRL_ATTR_FAMILY_NAME: u16 = 2;
-const NL80211_CMD_GET_INTERFACE: u8 = 5;
-const NL80211_ATTR_IFINDEX: u16 = 3;
-const NL80211_ATTR_SSID: u16 = 52;
-const NLMSG_ERROR: u16 = 2;
-
-/// Each reply message's attributes as (type, payload).
-pub type Attrs = Vec<Vec<(u16, Vec<u8>)>>;
-
-fn genl_socket() -> io::Result<OwnedFd> {
-    // SAFETY: a fresh netlink socket; ownership moves into the OwnedFd.
-    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, NETLINK_GENERIC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let tv = libc::timeval { tv_sec: 0, tv_usec: 300_000 };
-    // SAFETY: setting a timeval option on our socket.
-    unsafe {
-        libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&raw const tv).cast(), size_of::<libc::timeval>() as u32);
-    }
-    Ok(fd)
-}
-
-fn attr(kind: u16, payload: &[u8]) -> Vec<u8> {
-    let mut a = Vec::new();
-    a.extend(((4 + payload.len()) as u16).to_ne_bytes());
-    a.extend(kind.to_ne_bytes());
-    a.extend(payload);
-    a.resize(a.len().next_multiple_of(4), 0);
-    a
-}
-
-/// Attributes of each netlink message in `buf` of type `family`; an error reply fails.
-pub fn parse_genl(buf: &[u8], family: u16) -> io::Result<Attrs> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 16 <= buf.len() {
-        let len = u32::from_ne_bytes(buf[i..i + 4].try_into().unwrap_or_default()) as usize;
-        let kind = u16::from_ne_bytes([buf[i + 4], buf[i + 5]]);
-        if len < 16 || i + len > buf.len() {
-            break;
-        }
-        let msg = &buf[i..i + len];
-        if kind == NLMSG_ERROR {
-            let err = i32::from_ne_bytes(msg.get(16..20).and_then(|b| b.try_into().ok()).unwrap_or_default());
-            if err != 0 {
-                return Err(io::Error::from_raw_os_error(-err));
-            }
-        } else if kind == family && len >= 20 {
-            let mut attrs = Vec::new();
-            let mut j = 20;
-            while j + 4 <= len {
-                let alen = u16::from_ne_bytes([msg[j], msg[j + 1]]) as usize;
-                let atype = u16::from_ne_bytes([msg[j + 2], msg[j + 3]]) & 0x3fff;
-                if alen < 4 || j + alen > len {
-                    break;
-                }
-                attrs.push((atype, msg[j + 4..j + alen].to_vec()));
-                j += alen.next_multiple_of(4);
-            }
-            out.push(attrs);
-        }
-        i += len.next_multiple_of(4);
-    }
-    Ok(out)
-}
-
-fn genl(sock: &OwnedFd, family: u16, cmd: u8, attrs: &[u8]) -> io::Result<Attrs> {
-    let mut msg = Vec::new();
-    msg.extend(((20 + attrs.len()) as u32).to_ne_bytes());
-    msg.extend(family.to_ne_bytes());
-    msg.extend((libc::NLM_F_REQUEST as u16).to_ne_bytes());
-    msg.extend(1u32.to_ne_bytes());
-    msg.extend(0u32.to_ne_bytes());
-    msg.extend([cmd, 1, 0, 0]);
-    msg.extend(attrs);
-    // SAFETY: sending our buffer on our socket; the kernel is the default destination.
-    if unsafe { libc::send(sock.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut buf = vec![0u8; 16384];
-    // SAFETY: receiving into our buffer.
-    let n = unsafe { libc::recv(sock.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    parse_genl(&buf[..n as usize], family)
-}
-
-/// The network `ifindex` is connected to, from nl80211's GET_INTERFACE.
-pub fn ssid(ifindex: u32) -> io::Result<Option<String>> {
-    let sock = genl_socket()?;
-    let reply = genl(&sock, GENL_ID_CTRL, CTRL_CMD_GETFAMILY, &attr(CTRL_ATTR_FAMILY_NAME, b"nl80211\0"))?;
-    let family = reply
-        .iter()
-        .flatten()
-        .find(|(t, v)| *t == CTRL_ATTR_FAMILY_ID && v.len() >= 2)
-        .map(|(_, v)| u16::from_ne_bytes([v[0], v[1]]))
-        .ok_or_else(|| io::Error::other("no nl80211"))?;
-    let reply = genl(&sock, family, NL80211_CMD_GET_INTERFACE, &attr(NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes()))?;
-    Ok(reply.iter().flatten().find(|(t, _)| *t == NL80211_ATTR_SSID).map(|(_, v)| String::from_utf8_lossy(v).into_owned()).filter(|s| !s.is_empty()))
 }
 
 const BTPROTO_HCI: i32 = 1;
@@ -245,26 +119,6 @@ pub fn about() -> About {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn netlink_replies_parse_into_attributes() {
-        let attrs = [attr(NL80211_ATTR_IFINDEX, &3u32.to_ne_bytes()), attr(NL80211_ATTR_SSID, b"home-ap")].concat();
-        let mut msg = Vec::new();
-        msg.extend(((20 + attrs.len()) as u32).to_ne_bytes());
-        msg.extend(0x22u16.to_ne_bytes());
-        msg.extend([0u8; 10]);
-        msg.extend([7, 1, 0, 0]);
-        msg.extend(&attrs);
-        let got = parse_genl(&msg, 0x22).unwrap();
-        assert_eq!(got[0][1], (NL80211_ATTR_SSID, b"home-ap".to_vec()));
-        let mut err = Vec::new();
-        err.extend(36u32.to_ne_bytes());
-        err.extend(NLMSG_ERROR.to_ne_bytes());
-        err.extend([0u8; 10]);
-        err.extend((-19i32).to_ne_bytes());
-        err.extend([0u8; 16]);
-        assert_eq!(parse_genl(&err, 0x22).unwrap_err().raw_os_error(), Some(19));
-    }
 
     #[test]
     fn sizes_and_durations_read_short() {

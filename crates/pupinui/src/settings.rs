@@ -17,8 +17,9 @@ pub struct Settings {
     pub bridge: bool,
     /// Reserved for Settings > Sound (phase B).
     pub key_clicks: bool,
-    /// Seconds after the screen goes off before Wi-Fi turns off; 0 is never.
-    pub wifi_idle: u32,
+    /// Wi-Fi's idle-off time from before the Wi-Fi engine kept it; written back until the engine
+    /// has it.
+    pub old_wifi_idle: Option<u32>,
     pub old_display: OldDisplay,
 }
 
@@ -72,7 +73,7 @@ impl Default for Settings {
             order: Vec::new(),
             bridge: false,
             key_clicks: false,
-            wifi_idle: 1800,
+            old_wifi_idle: None,
             old_display: OldDisplay::default(),
         }
     }
@@ -99,7 +100,7 @@ impl Settings {
                 "order" => s.order = v.split(',').map(str::trim).filter(|i| valid_entry(i)).map(String::from).collect(),
                 "bridge" => s.bridge = on(v),
                 "key_clicks" => s.key_clicks = on(v),
-                "wifi_idle" => s.wifi_idle = v.parse().unwrap_or(s.wifi_idle),
+                "wifi_idle" => s.old_wifi_idle = v.parse().ok(),
                 _ => {}
             }
         }
@@ -109,13 +110,13 @@ impl Settings {
     pub fn write(&self) -> String {
         let on = |b: bool| if b { "on" } else { "off" };
         let mut text = format!(
-            "home: {}\norder: {}\nbridge: {}\nkey_clicks: {}\nwifi_idle: {}\n",
+            "home: {}\norder: {}\nbridge: {}\nkey_clicks: {}\n",
             if self.layout == Layout::Grid { "grid" } else { "carousel" },
             self.order.join(","),
             on(self.bridge),
             on(self.key_clicks),
-            self.wifi_idle,
         );
+        self.old_wifi_idle.iter().for_each(|v| text += &format!("wifi_idle: {v}\n"));
         let old = &self.old_display;
         old.theme.iter().for_each(|t| text += &format!("theme: {t}\n"));
         old.brightness.iter().for_each(|b| text += &format!("brightness: {b}\n"));
@@ -180,7 +181,7 @@ mod tests {
             order: vec![":settings".into(), "rftool".into(), ":terminal".into()],
             bridge: true,
             key_clicks: true,
-            wifi_idle: 600,
+            old_wifi_idle: Some(600),
             old_display: OldDisplay::default(),
         };
         assert_eq!(Settings::parse(&s.write()), s);

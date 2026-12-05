@@ -178,7 +178,6 @@ impl App {
 
     /// The checks that need no one, then the summary, saved.
     fn st_finish(&mut self, now: Instant) {
-        self.wifi = self.probe.wifi();
         self.bt = self.probe.bt();
         self.set_result(st::RADIOS, st::radios(&self.wifi, &self.bt));
         self.set_result(st::CAP, st::cap(&st::i2c_buses()));
