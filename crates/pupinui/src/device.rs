@@ -27,6 +27,8 @@ const SIGNALS: [i32; 4] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGC
 const KILL_AFTER: Duration = Duration::from_secs(3);
 const KEYBOARD_WAIT: Duration = Duration::from_secs(5);
 const SCREEN_WAIT: Duration = Duration::from_secs(15);
+/// How long the app in front gets to answer a screen text ask.
+const TEXT_WAIT: Duration = Duration::from_secs(1);
 
 fn check(r: i32) -> io::Result<OwnedFd> {
     if r < 0 {
@@ -500,7 +502,21 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
     if let Err(e) = kb.grab(false) {
         eprintln!("pupinui: keyboard release: {e}");
     }
-    let mut child = match registry::command(entry, dirs).spawn() {
+    let (mut asker, theirs) = match entry.text.then(pupin_gfx::screen_text::pair) {
+        Some(Ok((asker, theirs))) => (Some(asker), Some(theirs)),
+        Some(Err(e)) => {
+            eprintln!("pupinui: screen text: {e}");
+            (None, None)
+        }
+        None => (None, None),
+    };
+    let mut command = registry::command(entry, dirs);
+    if let Some(fd) = &theirs {
+        registry::hand_text_fd(&mut command, fd.as_raw_fd());
+    }
+    let spawned = command.spawn();
+    drop(theirs);
+    let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
             kb.discard();
@@ -533,7 +549,11 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
             && let Some(c) = control.as_mut()
         {
             for (i, env) in c.requests() {
-                let (body, changed, quit_app) = app_request(&env, app, &entry.id, now);
+                let asked = matches!(env.body, Some(Body::TextPull(_))).then(|| asker.as_mut()?.ask(TEXT_WAIT)).flatten();
+                let (body, changed, quit_app) = match asked {
+                    Some((seq, text)) => (Body::Text(Text { available: true, seq, text }), false, false),
+                    None => app_request(&env, app, &entry.id, now),
+                };
                 c.reply(i, &Envelope::new(env.id, body));
                 stop |= quit_app;
                 if changed {

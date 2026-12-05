@@ -47,6 +47,8 @@ pub struct App {
     pub icon: Option<PathBuf>,
     pub status_id: String,
     pub cwd: PathBuf,
+    /// `X-Pupin-Text=true`: the app answers screen text asks (pupin-gfx's `ScreenText`).
+    pub text: bool,
 }
 
 /// Every app in `sources`, in install order (oldest .desktop file first).
@@ -117,6 +119,7 @@ pub fn parse(id: &str, text: &str, base: &Path) -> Option<App> {
         icon,
         status_id: val("X-Pupin-Status").filter(|s| valid_id(s)).unwrap_or(id).to_string(),
         cwd: base.to_path_buf(),
+        text: val("X-Pupin-Text") == Some("true"),
     })
 }
 
@@ -132,6 +135,23 @@ pub fn command(app: &App, dirs: Option<&crate::status::Dirs>) -> std::process::C
     }
     reset_signals(&mut c);
     c
+}
+
+/// The child gets `fd` (one end of a screen text pair), named in `$PUPINUI_TEXT_FD` with our
+/// pid, so only that child takes it.
+pub fn hand_text_fd(c: &mut std::process::Command, fd: std::os::fd::RawFd) {
+    use std::os::unix::process::CommandExt;
+    c.env(pupin_gfx::screen_text::ENV, pupin_gfx::screen_text::env_value(fd));
+    // SAFETY: only fcntl, async-signal-safe, between fork and exec.
+    unsafe {
+        c.pre_exec(move || {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Signals pupinUI blocks or ignores go back to normal in the child: not every libc's spawn
@@ -201,6 +221,19 @@ mod tests {
     const RFTOOL: &str = "[Desktop Entry]\nType=Application\nName=RFtool\nComment=RF multi-tool\nExec=/usr/share/APPLaunch/bin/rftool\nIcon=share/images/rftool.pixel.png\nTerminal=false\nSysplause=true\n";
 
     #[test]
+    fn a_text_app_gets_its_end_of_the_pair() {
+        use std::os::fd::AsRawFd;
+        let (_asker, theirs) = pupin_gfx::screen_text::pair().unwrap();
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", &format!("test -S /proc/self/fd/${{PUPINUI_TEXT_FD%,*}} && test \"${{PUPINUI_TEXT_FD#*,}}\" = {}", std::process::id())]);
+        hand_text_fd(&mut c, theirs.as_raw_fd());
+        assert!(c.status().unwrap().success(), "the socket is open in the child");
+        let mut plain = std::process::Command::new("sh");
+        plain.args(["-c", &format!("test ! -e /proc/self/fd/{}", theirs.as_raw_fd())]);
+        assert!(plain.status().unwrap().success(), "other children do not get it");
+    }
+
+    #[test]
     fn an_applaunch_entry_reads_with_its_icon_beside_the_launcher() {
         let app = parse("rftool", RFTOOL, Path::new("/usr/share/APPLaunch")).unwrap();
         assert_eq!(app.name, "RFtool");
@@ -218,6 +251,8 @@ mod tests {
         assert_eq!(app.exec, vec!["clock", "--big"]);
         assert_eq!(app.icon.as_deref(), Some(Path::new("/opt/clock/icon64.png")));
         assert_eq!(app.status_id, "time");
+        assert!(!app.text);
+        assert!(parse("x", "[Desktop Entry]\nName=X\nExec=x\nX-Pupin-Text=true\n", Path::new("/")).unwrap().text);
         for skip in ["NoDisplay=true", "Hidden=true", "Terminal=true", "Type=Link"] {
             assert!(parse("x", &format!("[Desktop Entry]\nName=X\nExec=x\n{skip}\n"), Path::new("/")).is_none(), "{skip}");
         }

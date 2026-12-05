@@ -222,6 +222,9 @@ X-Pupin-Status=weather
 - `X-Pupin-Icon` (or `Icon`, if it ends in `.png`): a small pixel-art PNG, drawn at 64x64
   in the carousel. Without one, the carousel shows the name in a large font.
 - `X-Pupin-Status`: the id of the app's status line; the default is the file name.
+- `X-Pupin-Text=true`: the app answers screen text asks, so `megalink text` and `until:` work
+  inside it. pupinUI passes one end of a socket pair in `PUPINUI_TEXT_FD`; pupin-gfx's
+  `ScreenText` answers on it (see pupin-sdk's `examples/hello.rs`).
 - `Hidden`, `NoDisplay` and `Terminal=true` entries are skipped.
 
 Entries in `/usr/share/APPLaunch/applications/` are shown too, read-only.
