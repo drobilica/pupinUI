@@ -6,7 +6,6 @@ use crate::home::{self, Tile};
 use crate::probes::{About, Bt, Wifi};
 use crate::registry::{self, Source};
 use crate::settings::{self, Layout, Settings};
-use crate::sound::{self, Sound};
 use crate::status::{self, Change, Dirs};
 use crate::updates::{self, Updates};
 use crate::jobs::{Wake, Worker};
@@ -17,6 +16,8 @@ use pupin_gfx::image::Image;
 use crate::display_link::{DisplayNews, DisplaySettings};
 use crate::power_link::PowerNews;
 use crate::bt_link::BtNews;
+use crate::sound_link::SoundNews;
+use pupin_engine::api::sound::{self as sound_api, Op as SoundOp};
 use crate::wifi_link::WifiNews;
 use pupin_engine::api::bluetooth::{self as bt_api, Job as BtJob, Op as BtOp, PromptKind};
 use pupin_engine::api::wifi::{self as wifi_api, Job as WifiJob, Op as WifiOp};
@@ -34,6 +35,11 @@ mod selftest;
 mod terminal;
 
 pub const OFF_AFTER_DIM: Duration = Duration::from_secs(10);
+/// Volume changes sent ahead of the engine's answer; a held key waits beyond this, well below
+/// the engine's own queue limit.
+const SOUND_AHEAD: usize = 4;
+/// Settings pages that are clients of an engine need this package.
+const ENGINES_PACKAGE: &str = "pupinos-system";
 /// Device names kept for toasts before the list starts over.
 const MAX_NAMES: usize = 256;
 /// The Wi-Fi engine's idle-off time until it has said otherwise.
@@ -206,9 +212,15 @@ pub struct App {
     updates: Option<Box<dyn Updates>>,
     upd: updates::Status,
     upd_poll: Option<Instant>,
-    sound: Option<Worker<sound::Ask, sound::Reply>>,
-    snd: Option<sound::State>,
-    snd_err: Option<String>,
+    /// The sound engine's state; none before it answered.
+    snd: Option<sound_api::State>,
+    sound_unreachable: bool,
+    /// Calls for the sound engine; the main loop sends them.
+    pub sound_calls: Vec<SoundOp>,
+    /// A volume key was pressed: the level shows in a toast once the changes settle.
+    volume_toast: bool,
+    /// Changes sent since the engine last settled; a held key waits beyond a few.
+    sound_in_flight: usize,
     /// The Wi-Fi engine's state; none before it answered.
     wlan: Option<wifi_api::State>,
     wlan_err: Option<String>,
@@ -278,7 +290,6 @@ pub struct Config {
     pub megalink: Option<Box<dyn crate::megalink::Megalink>>,
     /// Settings → Updates, offered only with a helper.
     pub updates: Option<Box<dyn Updates>>,
-    pub sound: Option<Box<dyn Sound>>,
     /// The LED class folder holding the 5 V output switches.
     pub leds: Option<PathBuf>,
     /// The self-test's sound and IR, and where its results go.
@@ -337,9 +348,11 @@ impl App {
             updates: cfg.updates,
             upd: updates::Status::default(),
             upd_poll: None,
-            sound: cfg.sound.map(|s| sound::worker(s, cfg.wake.clone())),
             snd: None,
-            snd_err: None,
+            sound_unreachable: false,
+            sound_calls: Vec::new(),
+            volume_toast: false,
+            sound_in_flight: 0,
             wlan: None,
             wlan_err: None,
             wlan_unreachable: false,
@@ -401,29 +414,61 @@ impl App {
         }
     }
 
-    fn sound_send(&mut self, act: sound::Act, toast: bool, now: Instant) {
-        match &mut self.sound {
-            Some(w) => w.send(sound::Ask { act, toast }),
-            None if toast => self.toast(text::VOLUME_NA, false, now),
-            None => {}
-        }
+    /// The sound engine's state when it has an output.
+    fn snd_available(&self) -> Option<&sound_api::State> {
+        self.snd.as_ref().filter(|s| s.available)
     }
 
-    fn sound_reply(&mut self, r: sound::Reply, now: Instant) {
-        match r.state {
-            Ok(s) => {
-                if r.ask.toast {
-                    self.toast(text::volume(s.pct, s.muted), false, now);
+    /// `toast`: a volume key asked, so the change ends with a toast.
+    fn sound_send(&mut self, op: SoundOp, toast: bool, now: Instant) {
+        if self.sound_unreachable {
+            if toast {
+                self.toast(text::VOLUME_NA, false, now);
+            }
+            return;
+        }
+        if !matches!(op, SoundOp::Get(_)) {
+            if self.sound_in_flight >= SOUND_AHEAD {
+                return;
+            }
+            self.sound_in_flight += 1;
+        }
+        self.volume_toast |= toast;
+        self.sound_calls.push(op);
+    }
+
+    /// News from the sound engine: its state, and changes finishing, asked for here or elsewhere.
+    pub fn sound_news(&mut self, news: SoundNews, now: Instant) {
+        match news {
+            SoundNews::State(s) => {
+                let settled = !s.busy;
+                if settled {
+                    self.sound_in_flight = 0;
                 }
                 self.snd = Some(s);
-                self.snd_err = None;
-            }
-            Err(e) => {
-                eprintln!("pupinui: sound: {e}");
-                if r.ask.act != sound::Act::Read {
-                    self.toast(text::sound_failed(&e), true, now);
+                self.sound_unreachable = false;
+                if settled
+                    && std::mem::take(&mut self.volume_toast)
+                    && let Some(s) = self.snd_available()
+                {
+                    self.toast(text::volume(s.volume, s.muted), false, now);
                 }
-                self.snd_err = Some(e);
+            }
+            SoundNews::Done(d) if !d.error.is_empty() => {
+                self.volume_toast = false;
+                self.toast(text::sound_failed(&d.error), true, now);
+            }
+            SoundNews::Done(_) => {}
+            SoundNews::Failed(why) => {
+                self.volume_toast = false;
+                self.sound_in_flight = 0;
+                self.toast(text::sound_failed(&why), true, now);
+            }
+            SoundNews::Unreachable => {
+                self.snd = None;
+                self.sound_unreachable = true;
+                self.volume_toast = false;
+                self.sound_in_flight = 0;
             }
         }
         self.dirty = true;
@@ -714,9 +759,6 @@ impl App {
 
     /// Answers from background commands.
     fn take_jobs(&mut self, now: Instant) {
-        for r in self.sound.as_mut().map(Worker::take).unwrap_or_default() {
-            self.sound_reply(r, now);
-        }
         for r in self.st_jobs.as_mut().map(Worker::take).unwrap_or_default() {
             self.st_reply(r, now);
         }
@@ -724,7 +766,7 @@ impl App {
 
     #[cfg(test)]
     fn jobs_busy(&self) -> bool {
-        self.sound.as_ref().is_some_and(Worker::busy) || self.st_jobs.as_ref().is_some_and(Worker::busy)
+        self.st_jobs.as_ref().is_some_and(Worker::busy)
     }
 
     fn upd_page_open(&self) -> bool {
@@ -963,9 +1005,6 @@ impl App {
             c.1 = Page::Updates;
         }
         for c in v.iter_mut() {
-            if c.1 == Page::Sound && self.sound.is_none() {
-                c.1 = Page::Missing(text::SOUND);
-            }
             if c.1 == Page::Wifi && self.wlan_unreachable {
                 c.1 = Page::Missing(text::WIFI);
             }
@@ -1017,7 +1056,6 @@ impl App {
             }
         }
         self.about = self.probe.about();
-        self.sound_send(sound::Act::Read, false, now);
         self.minute(now);
         self.dirty = true;
     }
@@ -1504,8 +1542,8 @@ impl App {
                 return;
             }
             Key::VolumeUp | Key::VolumeDown | Key::Mute => {
-                let act = if k == Key::Mute { sound::Act::Mute } else { sound::Act::Step(k == Key::VolumeUp) };
-                self.sound_send(act, true, now);
+                let op = if k == Key::Mute { mute_toggle() } else { SoundOp::Step(sound_api::Step { up: k == Key::VolumeUp }) };
+                self.sound_send(op, true, now);
                 return;
             }
             Key::Screenshot => {
@@ -1601,7 +1639,7 @@ impl App {
                             self.upd_refresh(now);
                         }
                         if page == Page::Sound {
-                            self.sound_send(sound::Act::Read, false, now);
+                            self.sound_send(SoundOp::Get(sound_api::Get {}), false, now);
                         }
                         if page == Page::Wifi {
                             self.wifi_send(WifiOp::Refresh(wifi_api::Refresh {}));
@@ -1747,7 +1785,7 @@ impl App {
             Page::Ports => PORTS.len(),
             Page::Computers => self.computers.len(),
             Page::Updates => self.upd_actions().len(),
-            Page::Sound if self.snd.is_some() => 2,
+            Page::Sound if self.snd_available().is_some() => 2,
             Page::Wifi => self.wlan_rows(),
             Page::Bluetooth => self.blue_rows(),
             _ => 0,
@@ -1795,8 +1833,8 @@ impl App {
                 self.set_display(op);
             }
             Page::Sound if matches!(k, Key::Left | Key::Right | Key::Enter) => {
-                let act = if sel == 0 { sound::Act::Step(k != Key::Left) } else { sound::Act::Mute };
-                self.sound_send(act, false, now);
+                let op = if sel == 0 { SoundOp::Step(sound_api::Step { up: k != Key::Left }) } else { mute_toggle() };
+                self.sound_send(op, false, now);
             }
             Page::Wifi if k == SCAN_KEY => self.wifi_send(WifiOp::Scan(wifi_api::Scan {})),
             Page::Wifi if sel == 0 && matches!(k, Key::Left | Key::Right | Key::Enter) => {
@@ -1860,7 +1898,7 @@ impl App {
             Screen::Home => vec![soft(text::KEYS, Key::Help), soft(text::MOVE, MOVE_KEY), soft(text::OPEN, Key::Enter)],
             Screen::Settings { .. } => vec![BACK, soft(text::OPEN, Key::Enter)],
             Screen::Page { page: Page::Display, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
-            Screen::Page { page: Page::Sound, .. } if self.snd.is_some() => vec![BACK, soft(text::CHANGE, Key::Right)],
+            Screen::Page { page: Page::Sound, .. } if self.snd_available().is_some() => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::Wifi, sel } => match (sel, self.wlan_present()) {
                 (_, None) => vec![BACK],
                 (0, Some(s)) if s.radio => vec![BACK, soft(text::SCAN, SCAN_KEY), soft(text::CHANGE, Key::Right)],
@@ -1920,9 +1958,7 @@ impl App {
             _ => vec![("↑↓", text::HELP_MOVE), ("ENT", text::HELP_OPEN), ("ESC 4-5", text::HELP_BACK)],
         };
         keys.push(("Fn+U Fn+I", text::HELP_BRIGHT));
-        if self.sound.is_some() {
-            keys.push(("Fn+S/D Fn+A", text::HELP_VOLUME));
-        }
+        keys.push(("Fn+S/D Fn+A", text::HELP_VOLUME));
         keys.push(("Fn+J", text::HELP_SHOT));
         keys
     }
@@ -2075,9 +2111,9 @@ impl App {
                 Bt::None => (String::new(), Tone::Dim),
             },
             Page::WifiPassword | Page::WifiForget | Page::BtForget | Page::Reset => (String::new(), Tone::Dim),
-            Page::Sound => match &self.snd {
+            Page::Sound => match self.snd_available() {
                 Some(s) if s.muted => (text::MUTED.into(), Tone::Live),
-                Some(s) => (format!("{}%", s.pct), Tone::Live),
+                Some(s) => (format!("{}%", s.volume), Tone::Live),
                 None => (String::new(), Tone::Dim),
             },
             Page::Updates if self.upd.busy() => ("…".into(), Tone::Live),
@@ -2232,10 +2268,17 @@ impl App {
                     ui::message(c, th, IN_Y, &title, &[&key, "", text::REVOKE_BODY[0], text::REVOKE_BODY[1]]);
                 }
             }
-            Page::Sound => match &self.snd {
-                None => self.draw_loading(c, th, text::NO_SOUND, self.snd_err.as_deref()),
+            Page::Sound => match self.snd_available() {
+                None => {
+                    let why = match &self.snd {
+                        Some(s) if !s.busy => Some(s.problem.as_str()),
+                        None if self.sound_unreachable => Some(text::SOUND_ENGINE_NA),
+                        _ => None,
+                    };
+                    self.draw_loading(c, th, text::NO_SOUND, why)
+                }
                 Some(s) => {
-                    let vol = format!("← {}% →", s.pct);
+                    let vol = format!("← {}% →", s.volume);
                     let mute = format!("← {} →", if s.muted { text::ON } else { text::OFF });
                     let rows = [Row { label: text::VOLUME, right: &vol, right_tone: Tone::Live }, Row { label: text::MUTE, right: &mute, right_tone: Tone::Live }];
                     ui::list(c, th, IN_X, IN_Y, IN_W, rows.len(), &rows, sel);
@@ -2284,7 +2327,7 @@ impl App {
                     _ => None,
                 };
                 let (title, why) = match page {
-                    Page::Missing(_) => (text::not_available(what), text::tool_missing(tool_for(what))),
+                    Page::Missing(_) => (text::not_available(what), text::tool_missing(ENGINES_PACKAGE)),
                     _ => (text::status_coming(what), text::COMING_BODY.into()),
                 };
                 let body: Vec<&str> = now.as_deref().into_iter().chain([why.as_str()]).collect();
@@ -2476,11 +2519,8 @@ fn duration_text(secs: u32) -> String {
     }
 }
 
-fn tool_for(page: &str) -> &'static str {
-    match page {
-        text::SOUND => "wpctl",
-        _ => "pupinos-system",
-    }
+fn mute_toggle() -> SoundOp {
+    SoundOp::SetMute(sound_api::SetMute { mode: sound_api::Mute::Toggle as i32 })
 }
 
 fn cycle(i: usize, n: usize, forward: bool) -> usize {
@@ -2510,6 +2550,7 @@ pub fn save_screenshot(c: &Canvas) -> std::io::Result<String> {
 mod tests {
     use super::*;
     use crate::bt_link::FakeBt;
+    use crate::sound_link::FakeSound;
     use crate::wifi_link::FakeWifi;
     use std::rc::Rc;
 
@@ -2518,6 +2559,7 @@ mod tests {
         /// Answer the app's Wi-Fi and Bluetooth calls in `settle`.
         wifi: Option<Rc<RefCell<FakeWifi>>>,
         bt: Option<Rc<RefCell<FakeBt>>>,
+        sound: Option<Rc<RefCell<FakeSound>>>,
         root: PathBuf,
         t0: Instant,
     }
@@ -2555,7 +2597,6 @@ mod tests {
             adb,
             megalink: None,
             updates: None,
-            sound: None,
             leds: None,
             selftest: None,
             selftest_file: Some(root.join("state/selftest.txt")),
@@ -2564,7 +2605,7 @@ mod tests {
         };
         let mut app = App::new(cfg, t0);
         app.power_news(PowerNews::State(sample_power()), t0);
-        T { app, wifi: None, bt: None, root, t0 }
+        T { app, wifi: None, bt: None, sound: None, root, t0 }
     }
 
     fn names(app: &App) -> Vec<&str> {
@@ -2906,14 +2947,14 @@ mod tests {
         let mut t = setup("dirty", &[]);
         std::fs::write(t.root.join("blocker"), "").unwrap();
         t.app.settings_path = Some(t.root.join("blocker/settings.txt"));
-        t.app.settings.key_clicks = true;
+        t.app.settings.bridge = true;
         t.app.settings_dirty = true;
         t.app.save_settings();
         assert!(t.app.settings_dirty, "still to be saved");
         t.app.settings_path = Some(t.root.join("settings.txt"));
         t.app.save_settings();
         assert!(!t.app.settings_dirty);
-        assert!(std::fs::read_to_string(t.root.join("settings.txt")).unwrap().contains("key_clicks: on"));
+        assert!(std::fs::read_to_string(t.root.join("settings.txt")).unwrap().contains("bridge: on"));
     }
 
     #[test]
@@ -3149,6 +3190,12 @@ mod tests {
                 t.app.wifi_news(n, now);
             }
         }
+        while let Some(fake) = t.sound.as_ref().filter(|_| !t.app.sound_calls.is_empty()) {
+            let news: Vec<SoundNews> = std::mem::take(&mut t.app.sound_calls).into_iter().flat_map(|op| fake.borrow_mut().call(op)).collect();
+            for n in news {
+                t.app.sound_news(n, now);
+            }
+        }
         while let Some(fake) = t.bt.as_ref().filter(|_| !t.app.bt_calls.is_empty()) {
             let news: Vec<BtNews> = std::mem::take(&mut t.app.bt_calls).into_iter().flat_map(|op| fake.borrow_mut().call(op)).collect();
             for n in news {
@@ -3157,36 +3204,13 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
-    struct FakeSound(std::sync::Arc<std::sync::Mutex<(sound::State, bool)>>);
-
-    impl Sound for FakeSound {
-        fn read(&self) -> std::io::Result<sound::State> {
-            Ok(self.0.lock().unwrap().0.clone())
-        }
-        fn step(&self, up: bool) -> std::io::Result<()> {
-            let mut s = self.0.lock().unwrap();
-            if s.1 {
-                return Err(std::io::Error::other("no PipeWire"));
-            }
-            s.0.pct = if up { (s.0.pct + 5).min(100) } else { s.0.pct.saturating_sub(5) };
-            Ok(())
-        }
-        fn toggle_mute(&self) -> std::io::Result<()> {
-            let mut s = self.0.lock().unwrap();
-            s.0.muted = !s.0.muted;
-            Ok(())
-        }
-    }
-
-    fn with_sound(tag: &str) -> (T, FakeSound) {
+    fn with_sound(tag: &str) -> (T, Rc<RefCell<FakeSound>>) {
         let mut t = setup(tag, &["A"]);
-        let fake = FakeSound::default();
-        fake.0.lock().unwrap().0 = sound::State { pct: 40, muted: false, output: "Built-in Audio Speaker".into() };
-        t.app.sound = Some(sound::worker(Box::new(fake.clone()), crate::jobs::no_wake()));
+        let fake = Rc::new(RefCell::new(FakeSound::default()));
+        fake.borrow_mut().state.volume = 40;
+        t.sound = Some(fake.clone());
         let now = t.t0;
-        t.app.sound_send(sound::Act::Read, false, now);
-        settle(&mut t, now);
+        t.app.sound_news(SoundNews::State(fake.borrow().state.clone()), now);
         (t, fake)
     }
 
@@ -3208,17 +3232,21 @@ mod tests {
         t.app.key(Key::VolumeUp, now);
         assert_eq!(t.app.top(), Screen::Home);
         settle(&mut t, now);
-        assert_eq!(fake.0.lock().unwrap().0.pct, 45);
+        assert_eq!(fake.borrow().state.volume, 45);
         assert!(screen_text(&t.app).contains("Volume 45%"), "{}", screen_text(&t.app));
         t.app.key(Key::Enter, now);
         t.app.key(Key::Mute, now);
         settle(&mut t, now);
         assert!(screen_text(&t.app).contains("Volume 45% (muted)"));
         assert!(screen_text(&t.app).contains("Muted"), "the Settings list shows it");
-        fake.0.lock().unwrap().1 = true;
         t.app.key(Key::VolumeDown, now);
-        settle(&mut t, now);
+        t.app.sound_calls.clear();
+        t.app.sound_news(SoundNews::Done(sound_api::Done { error: "no PipeWire".into() }), now);
         assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("no PipeWire")));
+        t.app.toast = None;
+        t.app.sound_news(SoundNews::State(sound_api::State { volume: 70, ..fake.borrow().state.clone() }), now);
+        assert_eq!(t.app.snd.as_ref().map(|s| s.volume), Some(70));
+        assert!(t.app.toast.is_none(), "a change made elsewhere shows without a toast");
     }
 
     #[test]
@@ -3230,23 +3258,45 @@ mod tests {
         assert!(text.contains("40%") && text.contains("Built-in Audio Speaker"), "{text}");
         t.app.key(Key::Left, now);
         settle(&mut t, now);
-        assert_eq!(fake.0.lock().unwrap().0.pct, 35);
+        assert_eq!(fake.borrow().state.volume, 35);
         assert!(t.app.toast.is_none(), "the page shows the level itself");
         t.app.key(Key::Down, now);
         t.app.key(Key::Char('8'), now);
         settle(&mut t, now);
-        assert!(fake.0.lock().unwrap().0.muted);
+        assert!(fake.borrow().state.muted);
         assert!(screen_text(&t.app).contains("← On →"));
     }
 
     #[test]
-    fn without_wpctl_sound_says_not_available() {
+    fn without_the_sound_engine_sound_says_not_available() {
         let mut t = setup("nosound", &["A"]);
         let now = t.t0;
+        t.app.sound_news(SoundNews::Unreachable, now);
         t.app.key(Key::VolumeUp, now);
         assert!(screen_text(&t.app).contains("Volume: not available"));
-        open_category(&mut t, Page::Missing(text::SOUND), now);
-        assert!(screen_text(&t.app).contains("wpctl is not installed"));
+        open_category(&mut t, Page::Sound, now);
+        let text = screen_text(&t.app);
+        assert!(text.contains(text::NO_SOUND) && text.contains(text::SOUND_ENGINE_NA), "{text}");
+        t.app.sound_news(SoundNews::State(sound_api::State { problem: "no sound output".into(), ..Default::default() }), now);
+        assert!(screen_text(&t.app).contains("no sound output"));
+    }
+
+    #[test]
+    fn a_held_volume_key_waits_for_the_engine_and_no_engine_means_no_calls() {
+        let (mut t, _) = with_sound("volhold");
+        let now = t.t0;
+        for _ in 0..10 {
+            t.app.key_repeat(Key::VolumeUp, now);
+        }
+        assert_eq!(t.app.sound_calls.len(), SOUND_AHEAD, "the rest wait until the engine settles");
+        settle(&mut t, now);
+        t.app.key_repeat(Key::VolumeUp, now);
+        assert_eq!(t.app.sound_calls.len(), 1, "settled: the next step goes");
+        t.app.sound_calls.clear();
+        t.app.sound_news(SoundNews::Unreachable, now);
+        t.app.toast = None;
+        open_category(&mut t, Page::Sound, now);
+        assert!(t.app.sound_calls.is_empty() && t.app.toast.is_none(), "nothing to send, nothing to toast");
     }
 
     #[test]
@@ -3268,8 +3318,8 @@ mod tests {
     #[test]
     fn sound_screens_fit_the_panel() {
         let (mut t, fake) = with_sound("soundlayout");
-        fake.0.lock().unwrap().0.output = "A very long output device name that goes on and on".into();
-        t.app.sound_send(sound::Act::Read, false, t.t0);
+        fake.borrow_mut().state.output = "A very long output device name that goes on and on".into();
+        t.app.sound_send(SoundOp::Get(sound_api::Get {}), false, t.t0);
         let now = t.t0;
         settle(&mut t, now);
         for theme in 0..THEMES.len() {

@@ -227,18 +227,18 @@ pub fn updates_new(n: usize) -> String {
 }
 
 pub const NO_ANSWER: &str = "no answer";
-pub const NO_OUTPUT: &str = "nothing read";
 pub const NOT_AVAILABLE: &str = "not available";
 pub const VOLUME: &str = "Volume";
 pub const MUTE: &str = "Mute";
 pub const OUTPUT: &str = "Output";
 pub const MUTED: &str = "Muted";
 pub const NO_SOUND: &str = "No sound output.";
+pub const SOUND_ENGINE_NA: &str = "the sound engine is not running";
 pub const READING: &str = "Reading…";
 pub const NOTE_SOUND: &str = "Fn+S/D volume, Fn+A mute.";
 pub const VOLUME_NA: &str = "Volume: not available";
 
-pub fn volume(pct: u8, muted: bool) -> String {
+pub fn volume(pct: u32, muted: bool) -> String {
     if muted { format!("Volume {pct}% (muted)") } else { format!("Volume {pct}%") }
 }
 
@@ -382,6 +382,6 @@ pub fn st_play_failed(e: &str) -> String {
     format!("Could not play: {e}")
 }
 
-pub fn st_volume(pct: u8, muted: bool) -> String {
+pub fn st_volume(pct: u32, muted: bool) -> String {
     if muted { format!("volume {pct}%, muted") } else { format!("volume {pct}%") }
 }

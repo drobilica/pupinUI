@@ -115,7 +115,7 @@ impl App {
             self.set_result(st::SOUND, st::skipped(why));
             return self.set_phase(Phase::IrAsk);
         }
-        self.sound_send(crate::sound::Act::Read, false, now);
+        self.sound_send(pupin_engine::api::sound::Op::Get(pupin_engine::api::sound::Get {}), false, now);
         self.set_phase(Phase::Sound);
         self.st_play();
     }
@@ -136,8 +136,8 @@ impl App {
     fn st_sound_answer(&mut self, heard: bool) {
         let err = self.st.as_ref().and_then(|r| r.play_err.clone());
         let mut detail = vec![(if heard { "heard" } else { "not heard" }).to_string()];
-        if let Some(s) = &self.snd {
-            detail.push(text::st_volume(s.pct, s.muted));
+        if let Some(s) = self.snd_available() {
+            detail.push(text::st_volume(s.volume, s.muted));
         }
         detail.extend(err.map(|e| text::st_play_failed(&e)));
         let detail = detail.join(", ");
@@ -286,7 +286,7 @@ impl App {
                     (None, true) => text::ST_PLAYING.into(),
                     (None, false) => text::ST_PLAYED.into(),
                 };
-                let vol = self.snd.as_ref().map(|s| text::st_volume(s.pct, s.muted)).unwrap_or_default();
+                let vol = self.snd_available().map(|s| text::st_volume(s.volume, s.muted)).unwrap_or_default();
                 ui::message(c, th, IN_Y, text::ST_SOUND_ASK, &[&state, &vol]);
             }
             Phase::IrAsk => ui::message(c, th, IN_Y, text::ST_IR_TITLE, &text::ST_IR_BODY),

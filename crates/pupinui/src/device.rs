@@ -8,6 +8,7 @@ use crate::control::Control;
 use crate::display_link::DisplayLink;
 use crate::power_link::PowerLink;
 use crate::bt_link::BtLink;
+use crate::sound_link::SoundLink;
 use crate::wifi_link::WifiLink;
 use crate::registry;
 use crate::settings::{self, Settings};
@@ -194,7 +195,6 @@ pub fn run() -> io::Result<()> {
             adb: adb::Helper::find().map(|h| Box::new(h) as Box<dyn adb::Adb>),
             megalink: crate::megalink::find().map(|h| Box::new(h) as Box<dyn crate::megalink::Megalink>),
             updates: crate::updates::find().map(|h| Box::new(h) as Box<dyn crate::updates::Updates>),
-            sound: crate::sound::find().map(|t| Box::new(t) as Box<dyn crate::sound::Sound>),
             leds: Some("/sys/class/leds".into()),
             selftest: Some(Box::new(crate::selftest::find())),
             selftest_file: crate::selftest::results_path(),
@@ -230,6 +230,10 @@ pub fn run() -> io::Result<()> {
     let (mut bt, news) = BtLink::open(now);
     for n in news {
         app.bt_news(n, now);
+    }
+    let (mut sound, news) = SoundLink::open(now);
+    for n in news {
+        app.sound_news(n, now);
     }
     let mut canvas = Canvas::new();
     let mut lit = app.light;
@@ -271,6 +275,11 @@ pub fn run() -> io::Result<()> {
         for op in std::mem::take(&mut app.bt_calls) {
             for n in bt.call(op, now) {
                 app.bt_news(n, now);
+            }
+        }
+        for op in std::mem::take(&mut app.sound_calls) {
+            for n in sound.call(op, now) {
+                app.sound_news(n, now);
             }
         }
         if app.light != Light::Off && app.needs_draw() {
@@ -337,7 +346,7 @@ pub fn run() -> io::Result<()> {
                 last_state = Some(st);
             }
         }
-        let next = [app.next_deadline(now), kb.repeat_at(), power.retry_at(), display.retry_at(), wifi.retry_at(), bt.retry_at(), link.retry_at()].into_iter().flatten().min();
+        let next = [app.next_deadline(now), kb.repeat_at(), power.retry_at(), display.retry_at(), wifi.retry_at(), bt.retry_at(), sound.retry_at(), link.retry_at()].into_iter().flatten().min();
         timer.arm(next, now);
         let mut fds = vec![
             pfd(Some(kb.as_raw_fd())),
@@ -353,6 +362,7 @@ pub fn run() -> io::Result<()> {
             pfd(display.fd()),
             pfd(wifi.fd()),
             pfd(bt.fd()),
+            pfd(sound.fd()),
         ];
         let ctl_at = fds.len();
         fds.extend(control.iter().flat_map(|c| c.fds()).map(|f| pfd(Some(f))));
@@ -440,6 +450,11 @@ pub fn run() -> io::Result<()> {
         if ready(12) || bt.retry_at().is_some_and(|t| t <= now) {
             for n in bt.poll(now) {
                 app.bt_news(n, now);
+            }
+        }
+        if ready(13) || sound.retry_at().is_some_and(|t| t <= now) {
+            for n in sound.poll(now) {
+                app.sound_news(n, now);
             }
         }
         if ready(6) || ready(7) || link.retry_at().is_some_and(|t| t <= now) {

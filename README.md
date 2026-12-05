@@ -35,8 +35,8 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 | Settings | Wi-Fi, Bluetooth (including headphones), brightness, screen-off timer, Wi-Fi off after idle, sound, battery, Ext/Grove 5V (off at boot), Updates, About with a self-test, USB debugging, megaLink, reset settings, power off and reboot |
 | Terminal | a 40x9 shell on the device keyboard |
 
-Settings talks to pupinOS's engines for the battery, display, Wi-Fi and Bluetooth, and to
-PipeWire through `wpctl`; Updates uses apt.
+Settings talks to pupinOS's engines for the battery, display, Wi-Fi, Bluetooth and sound;
+Updates uses apt.
 
 ## Later
 
@@ -132,10 +132,10 @@ says *coming* when the helper is missing; the simulator uses `samples/fake-updat
 
 *Settings → Sound* shows the output volume (← → in 5% steps, at most 100%), mute and the
 current output device. Fn+S, Fn+D and Fn+A work on every screen pupinUI draws and show the
-level in a toast. It all goes through PipeWire's `wpctl` (`get-volume`, `set-volume -l 1.0`,
-`set-mute`, `inspect` on `@DEFAULT_AUDIO_SINK@`) in the user's session; without `wpctl` the
-page says *not available*. `$PUPINUI_WPCTL` overrides the command; the simulator uses
-`samples/fake-wpctl`.
+level in a toast. The page is a client of pupinOS's sound engine, which runs as the device
+user next to its PipeWire, so `megalink sound …` and changes made elsewhere (a headset
+connecting) show here too; without an output the page says why. The simulator answers with a
+sample output.
 
 Commands never run on the UI thread: each backend has one worker thread that runs its
 requests in order, each with a time limit, and wakes the main loop when it is done.
@@ -261,7 +261,7 @@ echo "18°C 54%" > "$PUPINUI_STATUS_DIR/.weather.tmp" && mv "$PUPINUI_STATUS_DIR
 
 `~/.config/pupinui/settings.txt` (or `$XDG_CONFIG_HOME/pupinui`, or `$PUPINUI_CONFIG`),
 one `key: value` per line: `home` (`grid`/`carousel`), `order`, `bridge` (`on`/`off`).
-`key_clicks` is unused. `theme`, `brightness`, `screen_off` and `wifi_idle` from older versions
+`theme`, `brightness`, `screen_off` and `wifi_idle` from older versions
 are handed to the display and Wi-Fi engines once.
 
 ## Building

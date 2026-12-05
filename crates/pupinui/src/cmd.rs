@@ -1,4 +1,4 @@
-//! System tools (wpctl), each call with a time limit. Only worker threads
+//! A system tool, each call with a time limit. Only worker threads
 //! call these, never the UI loop.
 
 use std::ffi::OsString;
@@ -37,13 +37,6 @@ impl Tool {
 
     pub fn at(path: impl Into<OsString>) -> Tool {
         Tool { argv: vec![path.into()] }
-    }
-
-    /// A sample script with its state kept under `dir`, through `env`.
-    #[cfg(test)]
-    pub fn fake(script: &str, var: &str, dir: &Path) -> Tool {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join(script);
-        Tool { argv: vec!["env".into(), format!("{var}={}", dir.display()).into(), path.into()] }
     }
 
     pub fn run(&self, args: &[&str], wait: Duration) -> io::Result<String> {

@@ -15,8 +15,6 @@ pub struct Settings {
     /// Home entry ids in the user's order.
     pub order: Vec<String>,
     pub bridge: bool,
-    /// Reserved for Settings > Sound (phase B).
-    pub key_clicks: bool,
     /// Wi-Fi's idle-off time from before the Wi-Fi engine kept it; written back until the engine
     /// has it.
     pub old_wifi_idle: Option<u32>,
@@ -72,7 +70,6 @@ impl Default for Settings {
             layout: Layout::Grid,
             order: Vec::new(),
             bridge: false,
-            key_clicks: false,
             old_wifi_idle: None,
             old_display: OldDisplay::default(),
         }
@@ -99,7 +96,6 @@ impl Settings {
                 "screen_off" => s.old_display.screen_off = v.parse().ok(),
                 "order" => s.order = v.split(',').map(str::trim).filter(|i| valid_entry(i)).map(String::from).collect(),
                 "bridge" => s.bridge = on(v),
-                "key_clicks" => s.key_clicks = on(v),
                 "wifi_idle" => s.old_wifi_idle = v.parse().ok(),
                 _ => {}
             }
@@ -110,11 +106,10 @@ impl Settings {
     pub fn write(&self) -> String {
         let on = |b: bool| if b { "on" } else { "off" };
         let mut text = format!(
-            "home: {}\norder: {}\nbridge: {}\nkey_clicks: {}\n",
+            "home: {}\norder: {}\nbridge: {}\n",
             if self.layout == Layout::Grid { "grid" } else { "carousel" },
             self.order.join(","),
             on(self.bridge),
-            on(self.key_clicks),
         );
         self.old_wifi_idle.iter().for_each(|v| text += &format!("wifi_idle: {v}\n"));
         let old = &self.old_display;
@@ -171,7 +166,8 @@ mod tests {
     fn first_boot_is_the_grid() {
         let s = Settings::default();
         assert_eq!(s.layout, Layout::Grid);
-        assert!(!s.key_clicks && s.old_display.is_empty());
+        assert!(s.old_display.is_empty());
+        assert_eq!(Settings::parse("key_clicks: on\n"), s, "an old line is ignored");
     }
 
     #[test]
@@ -180,7 +176,6 @@ mod tests {
             layout: Layout::Carousel,
             order: vec![":settings".into(), "rftool".into(), ":terminal".into()],
             bridge: true,
-            key_clicks: true,
             old_wifi_idle: Some(600),
             old_display: OldDisplay::default(),
         };

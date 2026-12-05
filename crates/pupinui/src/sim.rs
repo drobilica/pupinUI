@@ -4,6 +4,7 @@ use crate::adb;
 use crate::app::{self, App, Config, FakeProbe, Light};
 use crate::power_link::PowerNews;
 use crate::bt_link::BtNews;
+use crate::sound_link::SoundNews;
 use crate::wifi_link::WifiNews;
 use crate::registry::{self, Source};
 use crate::settings::{self, Settings};
@@ -28,12 +29,10 @@ pub fn run() -> Result<(), String> {
     let now = Instant::now();
     let helper = adb::Helper::find().unwrap_or_else(|| adb::Helper::at(samples_dir().with_file_name("fake-adb")));
     let updates = crate::updates::find().unwrap_or_else(|| adb::Helper::at(samples_dir().with_file_name("fake-updates")));
-    let sound = crate::cmd::Tool::from_env("PUPINUI_WPCTL").unwrap_or_else(|| crate::cmd::Tool::at(samples_dir().with_file_name("fake-wpctl")));
     let socket = std::env::var_os("PUPINUI_ADB_SOCKET").map_or_else(|| status::runtime_dir().join("adbd"), Into::into);
     let mut link = adb::Link::new(socket);
     let config = Config { settings, settings_path: Some(settings_path), sources, dirs: Some(dirs.clone()), probe: Box::new(FakeProbe), adb: Some(Box::new(helper)), updates: Some(Box::new(updates)),
         megalink: Some(Box::new(crate::megalink::find().unwrap_or_else(|| adb::Helper::at(samples_dir().with_file_name("fake-megalink"))))),
-        sound: Some(Box::new(sound)),
         leds: Some(fake_leds()),
         selftest: Some(Box::new(crate::selftest::find())),
         selftest_file: crate::selftest::results_path(),
@@ -46,6 +45,8 @@ pub fn run() -> Result<(), String> {
     app.wifi_news(WifiNews::State(wifi.state()), now);
     let mut bt = crate::bt_link::FakeBt::default();
     app.bt_news(BtNews::State(bt.state()), now);
+    let mut sound = crate::sound_link::FakeSound::default();
+    app.sound_news(SoundNews::State(sound.state.clone()), now);
     let mut bridge = if bridge_on {
         let port = std::env::var("PUPINUI_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(crate::BRIDGE_PORT);
         let s = pupin_gfx::bridge::token(&cfg).and_then(|t| pupin_gfx::bridge::Server::start(("127.0.0.1", port), crate::BRIDGE_MAGIC, t, || {})).map_err(|e| format!("bridge: {e}"))?;
@@ -121,6 +122,11 @@ pub fn run() -> Result<(), String> {
         for op in std::mem::take(&mut app.bt_calls) {
             for n in bt.call(op) {
                 app.bt_news(n, now);
+            }
+        }
+        for op in std::mem::take(&mut app.sound_calls) {
+            for n in sound.call(op) {
+                app.sound_news(n, now);
             }
         }
         if bt.pairing.is_some() && bt.state().prompt.is_some_and(|p| p.kind() == pupin_engine::api::bluetooth::PromptKind::Show) {

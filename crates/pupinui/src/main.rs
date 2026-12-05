@@ -22,7 +22,7 @@ mod selftest;
 mod settings;
 #[cfg(feature = "sim")]
 mod sim;
-mod sound;
+mod sound_link;
 mod status;
 mod term;
 mod text;
