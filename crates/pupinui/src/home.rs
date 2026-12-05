@@ -99,6 +99,12 @@ pub struct Tile<'a> {
 
 const GAP: i32 = 4;
 
+/// One colour on transparent, as the built-in icons are: drawn in the theme's colour.
+pub fn one_colour(icon: &Image) -> bool {
+    let mut opaque = icon.rgba.iter().filter(|p| p.3 > 0).map(|&(r, g, b, _)| (r, g, b));
+    opaque.next().is_some_and(|first| opaque.all(|p| p == first))
+}
+
 pub fn draw_grid(c: &mut Canvas, th: &Theme, tiles: &[Tile], sel: usize, moving: bool) {
     let f = &fonts().s;
     let tw = (IN_W - 2 * GAP) / COLS as i32;
@@ -201,6 +207,14 @@ pub fn draw_carousel(c: &mut Canvas, th: &Theme, tiles: &[Tile], sel: usize, mov
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_colour_icons_take_the_theme_colour() {
+        let icon = |rgba: Vec<(u8, u8, u8, u8)>| super::Image { w: rgba.len(), h: 1, rgba };
+        assert!(super::one_colour(&icon(vec![(255, 255, 255, 255), (0, 0, 0, 0), (255, 255, 255, 90)])));
+        assert!(!super::one_colour(&icon(vec![(255, 255, 255, 255), (200, 30, 30, 255)])));
+        assert!(!super::one_colour(&icon(vec![(0, 0, 0, 0)])));
+    }
+
     use super::*;
 
     #[test]

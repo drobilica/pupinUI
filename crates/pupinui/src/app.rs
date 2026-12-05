@@ -2060,7 +2060,7 @@ impl App {
                 line_live: *live,
                 badge: None,
                 icon: icon.as_ref().filter(|i| i.w > 0),
-                tint: matches!(e.target, Target::Settings | Target::Terminal),
+                tint: matches!(e.target, Target::Settings | Target::Terminal) || icon.as_ref().is_some_and(home::one_colour),
             })
             .collect();
         let n = self.entries.len();
