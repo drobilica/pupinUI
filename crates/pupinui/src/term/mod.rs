@@ -5,11 +5,11 @@ mod pty;
 pub mod vt;
 
 use pty::Pty;
-use pupin_ui::font::fonts;
-use pupin_ui::gfx::{Canvas, Rgb};
-use pupin_ui::theme::Theme;
-use pupin_ui::ui::{CELL_H, CELL_W};
-use pupin_ui::Key;
+use pupin_gfx::font::fonts;
+use pupin_gfx::gfx::{Canvas, Rgb};
+use pupin_gfx::theme::Theme;
+use pupin_gfx::ui::{CELL_H, CELL_W};
+use pupin_gfx::Key;
 use std::ffi::{CStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -305,14 +305,14 @@ mod tests {
 
     #[test]
     fn draws_cells_and_the_cursor() {
-        let th = &pupin_ui::theme::THEMES[0];
+        let th = &pupin_gfx::theme::THEMES[0];
         let mut t = Term::new(None);
         t.vt.feed(b"hi \x1b[41m \x1b[m");
         let mut c = Canvas::new();
         c.clear(th.bg);
         t.draw(&mut c, th, 0, 17);
         assert!(c.text_dump(th.sel_bg).lines().nth(1).unwrap().starts_with("hi"));
-        let px = |x: i32, y: i32| c.px[(y * pupin_ui::gfx::W + x) as usize];
+        let px = |x: i32, y: i32| c.px[(y * pupin_gfx::gfx::W + x) as usize];
         assert_eq!(px(3 * 8 + 1, 18), palette(th)[1].to565(), "red background");
         assert_eq!(px(4 * 8 + 1, 18), th.accent.to565(), "the cursor");
     }

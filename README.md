@@ -184,12 +184,13 @@ The results show as a list (the selected step's detail below it) and go to
 
 ## USB debugging
 
-On pupinOS, *Settings → Developer* turns adbd on and off (off by default; the state lives
-in systemd, not in settings.txt), shows whether a computer is attached, explains the OTG
+On pupinOS, *Settings → Developer* turns adbd on and off through
+`/usr/lib/pupinos/usb-debugging` (off by default; the state lives in systemd, not in
+settings.txt), shows whether a computer is attached, explains the OTG
 switch, and lists approved computers, each of which can be revoked after a confirmation.
 The same page switches megaLink on and off (the remote screen, keys and app control used by
 the `megalink` tools in [pupin-sdk](https://github.com/drobilica/pupin-sdk); off by default)
-through `/usr/lib/pupinos/megalink`. The page is hidden when neither helper exists.
+through `/usr/lib/pupinos/megalinkctl`. The page is hidden when neither helper exists.
 
 While USB debugging is on, pupinUI stays connected to adbd's framework socket
 (`/dev/socket/adbd`). When an unknown computer connects, adbd asks; pupinUI wakes the
@@ -318,13 +319,13 @@ pupinui ctl user@device right right enter wait:500 text shot:home.png
 ## Code
 
 `crates/pupinui` is the home screen, Settings and the Terminal. The drawing, fonts, themes,
-widgets, keyboard, simulator and bridge come from the `pupin-ui` crate in
+widgets, keyboard, simulator and bridge come from the `pupin-gfx` crate in
 [pupin-sdk](https://github.com/drobilica/pupin-sdk), shared with any app that wants to look
 the same.
 
 ## License
 
-pupinUI is [GPL-3.0-or-later](LICENSE). The `pupin-ui` crate is
+pupinUI is [GPL-3.0-or-later](LICENSE). The `pupin-gfx` crate is
 [MIT](https://github.com/drobilica/pupin-sdk/blob/main/LICENSE); its framebuffer flush and keyboard code come from
 zerotag (MIT, © sukoshi1507). The Spleen font is BSD-2-Clause, © Frederic Cambus
-([license](https://github.com/drobilica/pupin-sdk/blob/main/crates/pupin-ui/assets/fonts/LICENSE.spleen)).
+([license](https://github.com/drobilica/pupin-sdk/blob/main/crates/pupin-gfx/assets/fonts/LICENSE.spleen)).

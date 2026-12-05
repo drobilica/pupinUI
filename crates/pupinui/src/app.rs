@@ -13,14 +13,14 @@ use crate::status::{self, Change, Dirs};
 use crate::updates::{self, Updates};
 use crate::jobs::{Wake, Worker};
 use crate::{clock, text};
-use pupin_ui::font::fonts;
-use pupin_ui::gfx::{Canvas, Rgb, W};
-use pupin_ui::image::Image;
+use pupin_gfx::font::fonts;
+use pupin_gfx::gfx::{Canvas, Rgb, W};
+use pupin_gfx::image::Image;
 use crate::power_link::PowerNews;
 use pupin_engine::api::power::{Battery, Shutdown, State as PowerState};
-use pupin_ui::theme::{THEMES, Theme};
-use pupin_ui::ui::{self, BACK, CELL_H, IN_H, IN_W, IN_X, IN_Y, PAD, Row, Soft, Status, Tone, danger, soft};
-use pupin_ui::Key;
+use pupin_gfx::theme::{THEMES, Theme};
+use pupin_gfx::ui::{self, BACK, CELL_H, IN_H, IN_W, IN_X, IN_Y, PAD, Row, Soft, Status, Tone, danger, soft};
+use pupin_gfx::Key;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -176,6 +176,7 @@ impl Probe for std::rc::Rc<RefCell<FakeProbe>> {
 }
 
 /// What the power engine says about a typical battery, for the simulator and tests.
+#[cfg(any(test, feature = "sim"))]
 pub fn sample_power() -> PowerState {
     let battery = Battery { pct: 66, status: "Discharging".into(), voltage_mv: Some(3850), current_ma: Some(-210), temp_c10: Some(312), cycles: Some(6), supply_online: false };
     PowerState { battery: Some(battery), ..Default::default() }
@@ -1162,7 +1163,7 @@ impl App {
     }
 
     fn port_on(&self, i: usize) -> Option<bool> {
-        pupin_ui::sysfs::read::<u32>(self.port_path(i)?).map(|v| v > 0)
+        pupin_gfx::sysfs::read::<u32>(self.port_path(i)?).map(|v| v > 0)
     }
 
     fn port_toggle(&mut self, i: usize, now: Instant) {
@@ -2349,7 +2350,7 @@ pub fn save_screenshot(c: &Canvas) -> std::io::Result<String> {
         .map(|n| if n == 1 { format!("{stem}.png") } else { format!("{stem}-{n}.png") })
         .find(|n| std::fs::symlink_metadata(dir.join(n)).is_err())
         .unwrap_or_default();
-    pupin_ui::image::save_png(c, &dir.join(&name))?;
+    pupin_gfx::image::save_png(c, &dir.join(&name))?;
     Ok(name)
 }
 

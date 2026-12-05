@@ -1,6 +1,6 @@
 //! Keys as the bytes a program on the Linux console expects.
 
-use pupin_ui::Key;
+use pupin_gfx::Key;
 
 pub fn encode(k: Key, app_cursor: bool) -> Option<Vec<u8>> {
     let arrow = |c: u8| if app_cursor { vec![0x1b, b'O', c] } else { vec![0x1b, b'[', c] };

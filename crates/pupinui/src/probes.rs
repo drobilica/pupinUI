@@ -1,7 +1,7 @@
 //! What the system is doing: Wi-Fi (nl80211), Bluetooth (HCI), memory, disk.
 //! Each call is a few syscalls; nothing here runs on its own.
 
-use pupin_ui::sysfs;
+use pupin_gfx::sysfs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 

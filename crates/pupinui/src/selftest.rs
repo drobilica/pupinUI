@@ -4,7 +4,7 @@ use crate::cmd::Tool;
 use crate::jobs::{Wake, Worker};
 use crate::probes::{Bt, Wifi};
 use pupin_engine::api::power::Battery;
-use pupin_ui::Key;
+use pupin_gfx::Key;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -221,9 +221,9 @@ pub fn radios(wifi: &Wifi, bt: &Bt) -> Check {
 
 /// I2C buses and whether this user may open them.
 pub fn i2c_buses() -> Vec<(String, bool)> {
-    let mut v: Vec<(String, bool)> = pupin_ui::sysfs::entries("/dev")
+    let mut v: Vec<(String, bool)> = pupin_gfx::sysfs::entries("/dev")
         .into_iter()
-        .filter(|p| pupin_ui::sysfs::file_name(p).starts_with("i2c-"))
+        .filter(|p| pupin_gfx::sysfs::file_name(p).starts_with("i2c-"))
         .map(|p| {
             let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap_or_default();
             // SAFETY: access() reads a NUL-terminated path.
@@ -336,7 +336,7 @@ fn open_lirc(p: &Path) -> io::Result<File> {
 
 /// The first /dev/lirc* that can send and the first that receives raw pulses.
 fn lirc_pair() -> (Option<PathBuf>, Option<(PathBuf, File)>) {
-    let mut devs: Vec<PathBuf> = pupin_ui::sysfs::entries("/dev").into_iter().filter(|p| pupin_ui::sysfs::file_name(p).starts_with("lirc")).collect();
+    let mut devs: Vec<PathBuf> = pupin_gfx::sysfs::entries("/dev").into_iter().filter(|p| pupin_gfx::sysfs::file_name(p).starts_with("lirc")).collect();
     devs.sort();
     let (mut tx, mut rx) = (None, None);
     for p in devs {

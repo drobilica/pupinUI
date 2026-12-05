@@ -4,7 +4,7 @@
 use crate::adb::Helper;
 use std::io;
 
-pub const HELPER: &str = "/usr/lib/pupinos/updates";
+const HELPER: &str = "/usr/lib/pupinos/updates";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum State {
@@ -65,7 +65,7 @@ pub trait Updates {
 
 /// `$PUPINUI_UPDATES_HELPER` as it is, else the pupinOS helper through `sudo -n`.
 pub fn find() -> Option<Helper> {
-    Helper::find_at("PUPINUI_UPDATES_HELPER", HELPER)
+    Helper::find_at("PUPINUI_UPDATES_HELPER", &[HELPER])
 }
 
 impl Updates for Helper {

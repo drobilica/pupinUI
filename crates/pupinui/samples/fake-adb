@@ -1,5 +1,5 @@
 #!/bin/sh
-# Stands in for pupinOS's /usr/lib/pupinos/adb in the simulator. State lives in
+# Stands in for pupinOS's /usr/lib/pupinos/usb-debugging in the simulator. State lives in
 # $PUPINUI_FAKE_ADB; write a USB state such as "configured" to its usb file.
 d="${PUPINUI_FAKE_ADB:-${PUPINUI_RUNTIME:-${XDG_RUNTIME_DIR:-/tmp}/pupinui}/fake-adb}"
 mkdir -p "$d" && touch "$d/keys"

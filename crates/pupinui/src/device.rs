@@ -9,11 +9,11 @@ use crate::power_link::PowerLink;
 use crate::registry;
 use crate::settings::{self, Settings};
 use crate::status::{self, Dirs, Watcher};
-use pupin_ui::fb::Framebuffer;
+use pupin_gfx::fb::Framebuffer;
 use megalink_proto::{Body, Done, Envelope, Failure, FailureCode, State, Text};
-use pupin_ui::input::{Keyboard, Source};
-use pupin_ui::power::Backlight;
-use pupin_ui::{Canvas, Key};
+use pupin_gfx::input::{Keyboard, Source};
+use pupin_gfx::power::Backlight;
+use pupin_gfx::{Canvas, Key};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::ExitStatus;
@@ -208,7 +208,7 @@ pub fn run() -> io::Result<()> {
     let uevents = uevent_socket().map_err(|e| eprintln!("pupinui: uevents: {e}")).ok();
     let mut bridge = None;
     if bridge_on && wake_fd >= 0 {
-        match pupin_ui::bridge::token(&cfg).and_then(|t| pupin_ui::bridge::Server::start(("127.0.0.1", crate::BRIDGE_PORT), crate::BRIDGE_MAGIC, t, move || wake())) {
+        match pupin_gfx::bridge::token(&cfg).and_then(|t| pupin_gfx::bridge::Server::start(("127.0.0.1", crate::BRIDGE_PORT), crate::BRIDGE_MAGIC, t, move || wake())) {
             Ok(s) => bridge = Some(s),
             Err(e) => eprintln!("pupinui: bridge: {e}"),
         }
@@ -543,7 +543,7 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
     (status, quit)
 }
 
-fn local_double_esc(p: &pupin_ui::input::Press, last: &mut Option<Instant>, now: Instant) -> bool {
+fn local_double_esc(p: &pupin_gfx::input::Press, last: &mut Option<Instant>, now: Instant) -> bool {
     if p.repeat || p.key != Key::Esc {
         return false;
     }

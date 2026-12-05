@@ -1,11 +1,11 @@
 //! Home: entries as a grid of live tiles in pages, or a carousel of one big entry.
 
-use pupin_ui::font::fonts;
-use pupin_ui::gfx::Canvas;
-use pupin_ui::image::Image;
-use pupin_ui::theme::{Focus, Theme};
-use pupin_ui::ui::{self, CELL_H, CELL_W, IN_H, IN_W, IN_X, IN_Y};
-use pupin_ui::Key;
+use pupin_gfx::font::fonts;
+use pupin_gfx::gfx::Canvas;
+use pupin_gfx::image::Image;
+use pupin_gfx::theme::{Focus, Theme};
+use pupin_gfx::ui::{self, CELL_H, CELL_W, IN_H, IN_W, IN_X, IN_Y};
+use pupin_gfx::Key;
 
 pub const COLS: usize = 3;
 pub const PER_PAGE: usize = 6;
@@ -160,7 +160,7 @@ pub fn draw_carousel(c: &mut Canvas, th: &Theme, tiles: &[Tile], sel: usize, mov
     }
     let t = &tiles[sel];
     let name_col = if th.focus == Focus::Outline { th.accent } else { s.fg };
-    let center = |c: &mut Canvas, font: &pupin_ui::font::Font, y: i32, text: &str, col| {
+    let center = |c: &mut Canvas, font: &pupin_gfx::font::Font, y: i32, text: &str, col| {
         let text = ui::fit_px(font, text, w - 8);
         font.draw(c, x + (w - font.width(&text)) / 2, y, &text, col);
     };

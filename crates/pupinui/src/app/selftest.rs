@@ -3,11 +3,11 @@
 use super::{App, Screen, DOUBLE_ESC};
 use crate::selftest::{self as st, Ask, Check, KeyTest, Outcome, Reply};
 use crate::{clock, text};
-use pupin_ui::font::fonts;
-use pupin_ui::gfx::{Canvas, Rgb, W};
-use pupin_ui::theme::Theme;
-use pupin_ui::ui::{self, BACK, CELL_H, FOOT_Y, IN_W, IN_X, IN_Y, Row, Soft, Tone, danger, soft};
-use pupin_ui::Key;
+use pupin_gfx::font::fonts;
+use pupin_gfx::gfx::{Canvas, Rgb, W};
+use pupin_gfx::theme::Theme;
+use pupin_gfx::ui::{self, BACK, CELL_H, FOOT_Y, IN_W, IN_X, IN_Y, Row, Soft, Tone, danger, soft};
+use pupin_gfx::Key;
 use std::time::Instant;
 
 const NO_KEY: Key = Key::Char('\u{15}');

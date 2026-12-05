@@ -6,12 +6,12 @@ license = "GPL-3.0-or-later"
 description = "pupinOS home screen: launcher and Settings for small handheld screens"
 
 [dependencies]
-pupin-ui = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.5.0" }
-megalink-proto = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.5.0" }
-pupin-engine = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.5.0" }
+pupin-gfx = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.6.0" }
+megalink-proto = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.6.0" }
+pupin-engine = { git = "https://github.com/drobilica/pupin-sdk", tag = "v0.6.0" }
 libc = "0.2"
 prost = "0.14"
 
 [features]
 default = ["sim"]
-sim = ["pupin-ui/sim"]
+sim = ["pupin-gfx/sim"]

@@ -3,7 +3,8 @@
 use crate::adb::Helper;
 use std::io;
 
-const HELPER: &str = "/usr/lib/pupinos/megalink";
+/// The pupinOS helper; older pupinos-megalink packages call it `megalink`.
+const HELPERS: [&str; 2] = ["/usr/lib/pupinos/megalinkctl", "/usr/lib/pupinos/megalink"];
 
 pub trait Megalink {
     fn on(&self) -> io::Result<bool>;
@@ -13,7 +14,7 @@ pub trait Megalink {
 /// `$PUPINUI_MEGALINK_HELPER` as it is, else the pupinOS helper through `sudo -n`; None when
 /// there is neither, and the switch is not offered.
 pub fn find() -> Option<Helper> {
-    Helper::find_at("PUPINUI_MEGALINK_HELPER", HELPER)
+    Helper::find_at("PUPINUI_MEGALINK_HELPER", &HELPERS)
 }
 
 impl Megalink for Helper {

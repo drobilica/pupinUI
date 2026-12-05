@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const HELPER: &str = "/usr/lib/pupinos/adb";
+/// The pupinOS helper; images before 2026-12-05 call it `adb`.
+const HELPERS: [&str; 2] = ["/usr/lib/pupinos/usb-debugging", "/usr/lib/pupinos/adb"];
 pub const SOCKET: &str = "/dev/socket/adbd";
 const HELPER_WAIT: Duration = Duration::from_secs(15);
 const PACKET_MAX: usize = 4096;
@@ -82,15 +83,16 @@ impl Helper {
     /// `$PUPINUI_ADB_HELPER` run as it is, else the pupinOS helper through `sudo -n`; None
     /// when there is neither, and USB debugging is not offered.
     pub fn find() -> Option<Helper> {
-        Helper::find_at("PUPINUI_ADB_HELPER", HELPER)
+        Helper::find_at("PUPINUI_ADB_HELPER", &HELPERS)
     }
 
-    /// `$<env>` run as it is, else `path` through `sudo -n` when it exists.
-    pub fn find_at(env: &str, path: &str) -> Option<Helper> {
+    /// `$<env>` run as it is, else the first of `paths` that exists, through `sudo -n`.
+    pub fn find_at(env: &str, paths: &[&str]) -> Option<Helper> {
         if let Some(p) = std::env::var_os(env).filter(|p| !p.is_empty()) {
             return Some(Helper { argv: vec![p] });
         }
-        Path::new(path).exists().then(|| Helper { argv: vec!["sudo".into(), "-n".into(), path.into()] })
+        let path = paths.iter().find(|p| Path::new(p).exists())?;
+        Some(Helper { argv: vec!["sudo".into(), "-n".into(), path.into()] })
     }
 
     #[cfg(any(test, feature = "sim"))]

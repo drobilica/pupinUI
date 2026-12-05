@@ -1,7 +1,7 @@
 //! `pupinui ctl`: drive a running pupinUI through its debug bridge.
 
-use pupin_ui::bridge::Client;
-use pupin_ui::Key;
+use pupin_gfx::bridge::Client;
+use pupin_gfx::Key;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -85,7 +85,7 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
             "wait" => std::thread::sleep(Duration::from_millis(arg.parse().unwrap_or(0))),
             "text" => println!("{}\n{}", c.text()?, "-".repeat(40)),
             "shot" => {
-                pupin_ui::image::save_png(&c.shot()?, std::path::Path::new(arg))?;
+                pupin_gfx::image::save_png(&c.shot()?, std::path::Path::new(arg))?;
                 println!("saved {arg}");
             }
             _ => c.key(Key::parse(step).ok_or_else(|| std::io::Error::other(format!("unknown step {step:?}\n{USAGE}")))?)?,

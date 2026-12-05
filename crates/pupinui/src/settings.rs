@@ -31,7 +31,7 @@ pub const WIFI_IDLE: [u32; 5] = [300, 900, 1800, 3600, 0];
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            theme: pupin_ui::theme::by_name("Console").unwrap_or(0),
+            theme: pupin_gfx::theme::by_name("Console").unwrap_or(0),
             layout: Layout::Grid,
             brightness: 60,
             screen_off: 60,
@@ -51,7 +51,7 @@ impl Settings {
             let Some((k, v)) = line.split_once(':') else { continue };
             let v = v.trim();
             match k.trim() {
-                "theme" => s.theme = pupin_ui::theme::by_name(v).unwrap_or(s.theme),
+                "theme" => s.theme = pupin_gfx::theme::by_name(v).unwrap_or(s.theme),
                 "home" => {
                     s.layout = match v {
                         "carousel" => Layout::Carousel,
@@ -75,7 +75,7 @@ impl Settings {
         let on = |b: bool| if b { "on" } else { "off" };
         format!(
             "theme: {}\nhome: {}\nbrightness: {}\nscreen_off: {}\norder: {}\nbridge: {}\nkey_clicks: {}\nwifi_idle: {}\n",
-            pupin_ui::THEMES[self.theme].name,
+            pupin_gfx::THEMES[self.theme].name,
             if self.layout == Layout::Grid { "grid" } else { "carousel" },
             self.brightness,
             self.screen_off,
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn first_boot_is_console_and_grid() {
         let s = Settings::default();
-        assert_eq!(pupin_ui::THEMES[s.theme].name, "Console");
+        assert_eq!(pupin_gfx::THEMES[s.theme].name, "Console");
         assert_eq!(s.layout, Layout::Grid);
         assert!(!s.key_clicks);
     }

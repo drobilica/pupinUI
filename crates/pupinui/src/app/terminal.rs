@@ -3,10 +3,10 @@
 use super::{App, Screen, DOUBLE_ESC};
 use crate::term::Read;
 use crate::text;
-use pupin_ui::gfx::{Canvas, H, W};
-use pupin_ui::theme::Theme;
-use pupin_ui::ui::{self, CONTENT_Y, soft};
-use pupin_ui::Key;
+use pupin_gfx::gfx::{Canvas, H, W};
+use pupin_gfx::theme::Theme;
+use pupin_gfx::ui::{self, CONTENT_Y, soft};
+use pupin_gfx::Key;
 use std::os::fd::RawFd;
 use std::time::Instant;
 

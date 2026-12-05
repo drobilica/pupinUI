@@ -1,5 +1,5 @@
 #!/bin/sh
-# Stands in for pupinOS's /usr/lib/pupinos/megalink in the simulator.
+# Stands in for pupinOS's /usr/lib/pupinos/megalinkctl in the simulator.
 f="${PUPINUI_RUNTIME:-${XDG_RUNTIME_DIR:-/tmp}/pupinui}/fake-megalink-on"
 case "$1" in
 enable) mkdir -p "$(dirname "$f")" && touch "$f" ;;
