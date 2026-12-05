@@ -611,6 +611,10 @@ fn home_request(env: &Envelope, app: &mut App, canvas: &Canvas, text_seq: u64, n
             let changed = app.set_mirror(m.on, now);
             (Body::Done(Done {}), changed)
         }
+        Some(Body::Wake(_)) => {
+            app.wake(now);
+            (Body::Done(Done {}), false)
+        }
         _ => (failure(FailureCode::Unsupported, "not a home screen request"), false),
     }
 }
@@ -627,6 +631,7 @@ fn app_request(env: &Envelope, app: &mut App, running: &str, now: Instant) -> (B
             let changed = app.set_mirror(m.on, now);
             (Body::Done(Done {}), changed, false)
         }
+        Some(Body::Wake(_)) => (Body::Done(Done {}), false, false),
         _ => (failure(FailureCode::Unsupported, "not a home screen request"), false, false),
     }
 }
