@@ -265,6 +265,8 @@ pub struct App {
     dirty: bool,
     /// The id of the app to start now.
     pub launch: Option<String>,
+    /// megaLink mirror mode: dimmed, awake, DBG badge, the device's own keys ignored.
+    pub mirror: bool,
     pub power: Option<Power>,
     /// Save the frame just drawn as a screenshot.
     pub shot: bool,
@@ -327,6 +329,7 @@ impl App {
             dirs: cfg.dirs,
             toast: None,
             light: Light::On,
+            mirror: false,
             last_activity: now,
             light_since: now,
             minute_at: now,
@@ -883,6 +886,7 @@ impl App {
     /// The backlight level the screen should have now.
     pub fn backlight(&self) -> u8 {
         match self.light {
+            Light::On if self.mirror => self.settings.brightness.min(DIM_PCT),
             Light::On => self.settings.brightness,
             Light::Dim => self.settings.brightness.min(DIM_PCT),
             Light::Off => 0,
@@ -1019,6 +1023,42 @@ impl App {
         self.critical_seen.map(|t| t + CRITICAL_CONFIRM)
     }
 
+    /// Turns megaLink mirror mode on or off. True when it changed.
+    pub fn set_mirror(&mut self, on: bool, now: Instant) -> bool {
+        if self.mirror == on {
+            return false;
+        }
+        self.mirror = on;
+        ui::set_debug(on);
+        self.last_activity = now;
+        self.set_light(Light::On, now);
+        self.dirty = true;
+        true
+    }
+
+    pub fn locked(&self) -> bool {
+        self.top() == Screen::Locked
+    }
+
+    /// Why a remote app start must wait: lock screen, empty-battery countdown or power off.
+    pub fn launch_blocked(&self) -> Option<&'static str> {
+        if self.locked() {
+            Some("the device is locked")
+        } else if self.counting() {
+            Some("the battery is empty")
+        } else if self.stack.iter().any(|s| matches!(s, Screen::Stopping { .. })) {
+            Some("the device is powering off")
+        } else {
+            None
+        }
+    }
+
+    /// Screen on and the idle timer restarted, as a key press would.
+    pub fn wake(&mut self, now: Instant) {
+        self.last_activity = now;
+        self.set_light(Light::On, now);
+    }
+
     /// An app has the screen now: warnings wait until it is back.
     pub fn app_started(&mut self) {
         self.in_app = true;
@@ -1124,7 +1164,7 @@ impl App {
         }
         match self.light {
             Light::On => {
-                if self.settings.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest {
+                if !self.mirror && self.settings.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest {
                     d.push(self.last_activity + Duration::from_secs(u64::from(self.settings.screen_off)));
                 }
                 d.push(self.minute_at);
@@ -1167,7 +1207,7 @@ impl App {
             self.power_failed(&text::POWER_NO_ANSWER, now);
         }
         match self.light {
-            Light::On if self.settings.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest && now >= self.last_activity + Duration::from_secs(u64::from(self.settings.screen_off)) => {
+            Light::On if !self.mirror && self.settings.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest && now >= self.last_activity + Duration::from_secs(u64::from(self.settings.screen_off)) => {
                 self.set_light(Light::Dim, now);
                 self.save_settings();
             }

@@ -4,11 +4,13 @@
 
 use crate::adb;
 use crate::app::{self, App, Config, Light, Power, RealProbe};
+use crate::control::Control;
 use crate::registry;
 use crate::settings::{self, Settings};
 use crate::status::{self, Dirs, Watcher};
 use pupin_ui::fb::Framebuffer;
-use pupin_ui::input::Keyboard;
+use megalink_proto::{Body, Done, Envelope, Failure, FailureCode, State, Text};
+use pupin_ui::input::{Keyboard, Source};
 use pupin_ui::power::Backlight;
 use pupin_ui::{Canvas, Key};
 use std::io;
@@ -225,6 +227,10 @@ pub fn run() -> io::Result<()> {
     let mut lit = app.light;
     let mut power_job: Option<PowerJob> = None;
     let mut link = adb::Link::new(adb::Link::socket_path());
+    let mut control = Control::bind().map_err(|e| eprintln!("pupinui: control socket: {e}")).ok();
+    let mut text_seq = 0u64;
+    let mut local_esc: Option<Instant> = None;
+    let mut last_state: Option<State> = None;
     let result = loop {
         let now = Instant::now();
         app.tick(now);
@@ -252,6 +258,7 @@ pub fn run() -> io::Result<()> {
             if let Err(e) = fb.present(&canvas) {
                 break Err(e);
             }
+            text_seq += 1;
             if !marked_ready {
                 marked_ready = std::fs::write(&ready, b"").is_ok();
             }
@@ -268,7 +275,10 @@ pub fn run() -> io::Result<()> {
             let Some(entry) = app.apps.iter().find(|a| a.id == id).cloned() else { continue };
             drop(watcher.take());
             app.app_started();
-            let (outcome, stop) = launch(&entry, &mut app, dirs.as_ref(), &mut kb, &sigfd, uevents.as_ref(), &timer);
+            if let Some(c) = control.as_mut() {
+                c.broadcast(&state_event(&app, Some(&entry.id)));
+            }
+            let (outcome, stop) = launch(&entry, &mut app, dirs.as_ref(), &mut kb, &sigfd, uevents.as_ref(), &timer, &mut control, &mut backlight);
             kb.rescan();
             if let Err(e) = kb.grab(true) {
                 eprintln!("pupinui: keyboard grab: {e}");
@@ -285,6 +295,9 @@ pub fn run() -> io::Result<()> {
             }
             watcher = start_watch(&app);
             app.app_finished(&id, outcome, Instant::now());
+            if let Some(c) = control.as_mut() {
+                c.broadcast(&state_event(&app, None));
+            }
             if stop {
                 break Ok(());
             }
@@ -308,9 +321,19 @@ pub fn run() -> io::Result<()> {
                 }
             }
         }
+        if let Some(c) = control.as_mut() {
+            if app.mirror && !c.has_clients() {
+                app.set_mirror(false, now);
+            }
+            let st = state(&app, None);
+            if last_state.as_ref() != Some(&st) {
+                c.broadcast(&Envelope::new(0, Body::State(st.clone())));
+                last_state = Some(st);
+            }
+        }
         let next = [app.next_deadline(now), kb.repeat_at(), power_job.as_ref().map(|j| j.deadline), link.retry_at()].into_iter().flatten().min();
         timer.arm(next, now);
-        let mut fds = [
+        let mut fds = vec![
             pfd(Some(kb.as_raw_fd())),
             pfd(Some(sigfd.as_raw_fd())),
             pfd(Some(timer.0.as_raw_fd())),
@@ -321,9 +344,22 @@ pub fn run() -> io::Result<()> {
             pfd(link.fds()[1]),
             pfd(app.term_fd()),
         ];
+        let ctl_at = fds.len();
+        fds.extend(control.iter().flat_map(|c| c.fds()).map(|f| pfd(Some(f))));
         poll(&mut fds);
         let now = Instant::now();
         let ready = |i: usize| fds[i].revents != 0;
+        if fds[ctl_at..].iter().any(|f| f.revents != 0)
+            && let Some(c) = control.as_mut()
+        {
+            for (i, env) in c.requests() {
+                let (body, changed) = home_request(&env, &mut app, &canvas, text_seq, now);
+                c.reply(i, &Envelope::new(env.id, body));
+                if changed {
+                    c.broadcast(&state_event(&app, None));
+                }
+            }
+        }
         if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
             break Err(io::Error::other("the keyboard went away"));
         }
@@ -341,6 +377,15 @@ pub fn run() -> io::Result<()> {
         }
         if ready(0) || kb.repeat_at().is_some_and(|t| t <= now) {
             for p in kb.read(now) {
+                if app.mirror && p.source != Source::Remote {
+                    if local_double_esc(&p, &mut local_esc, now)
+                        && app.set_mirror(false, now)
+                        && let Some(c) = control.as_mut()
+                    {
+                        c.broadcast(&state_event(&app, None));
+                    }
+                    continue;
+                }
                 if p.repeat {
                     app.key_repeat(p.key, now);
                 } else {
@@ -352,7 +397,9 @@ pub fn run() -> io::Result<()> {
                 }
             }
             for s in kb.take_scans() {
-                app.scan(s, now);
+                if !app.mirror {
+                    app.scan(s, now);
+                }
             }
         }
         if ready(3)
@@ -412,7 +459,8 @@ fn signal_group(group: i32, sig: i32) -> bool {
 /// Runs `entry` with the keyboard released and waits for it, still watching the battery. The
 /// app gets SIGTERM, then SIGKILL [`KILL_AFTER`] later, when pupinUI is asked to stop or the
 /// battery is empty. True when pupinUI should stop.
-fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Keyboard, sigfd: &OwnedFd, uevents: Option<&OwnedFd>, timer: &Timer) -> (io::Result<ExitStatus>, bool) {
+#[allow(clippy::too_many_arguments)]
+fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Keyboard, sigfd: &OwnedFd, uevents: Option<&OwnedFd>, timer: &Timer, control: &mut Option<Control>, backlight: &mut Option<Backlight>) -> (io::Result<ExitStatus>, bool) {
     if let Err(e) = kb.grab(false) {
         eprintln!("pupinui: keyboard release: {e}");
     }
@@ -428,6 +476,7 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
     let mut kill_at = None;
     let mut read_at = Instant::now() + BATTERY_POLL;
     let mut last_esc: Option<Instant> = None;
+    let mut local_esc: Option<Instant> = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Ok(s),
@@ -440,10 +489,33 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
             kill_at = None;
         }
         timer.arm(earliest(kill_at, earliest(Some(read_at), app.battery_deadline())), now);
-        let mut fds = [pfd(Some(sigfd.as_raw_fd())), pfd(Some(timer.0.as_raw_fd())), pfd(uevents.map(|u| u.as_raw_fd())), pfd(Some(kb.as_raw_fd()))];
+        let mut fds = vec![pfd(Some(sigfd.as_raw_fd())), pfd(Some(timer.0.as_raw_fd())), pfd(uevents.map(|u| u.as_raw_fd())), pfd(Some(kb.as_raw_fd()))];
+        fds.extend(control.iter().flat_map(|c| c.fds()).map(|f| pfd(Some(f))));
         poll(&mut fds);
         let now = Instant::now();
         let mut stop = false;
+        if fds[4..].iter().any(|f| f.revents != 0)
+            && let Some(c) = control.as_mut()
+        {
+            for (i, env) in c.requests() {
+                let (body, changed, quit_app) = app_request(&env, app, &entry.id, now);
+                c.reply(i, &Envelope::new(env.id, body));
+                stop |= quit_app;
+                if changed {
+                    if let Some(b) = backlight.as_mut() {
+                        b.set(app.backlight());
+                    }
+                    c.broadcast(&state_event(app, Some(&entry.id)));
+                }
+            }
+            if app.mirror
+                && !c.has_clients()
+                && app.set_mirror(false, now)
+                && let Some(b) = backlight.as_mut()
+            {
+                b.set(app.backlight());
+            }
+        }
         if fds[0].revents != 0 && signals(sigfd).iter().any(|s| *s != libc::SIGCHLD) {
             quit = true;
             stop = true;
@@ -453,6 +525,17 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
         }
         if fds[3].revents != 0 {
             for p in kb.read(now) {
+                if app.mirror && p.source != Source::Remote {
+                    if local_double_esc(&p, &mut local_esc, now) && app.set_mirror(false, now) {
+                        if let Some(b) = backlight.as_mut() {
+                            b.set(app.backlight());
+                        }
+                        if let Some(c) = control.as_mut() {
+                            c.broadcast(&state_event(app, Some(&entry.id)));
+                        }
+                    }
+                    continue;
+                }
                 if p.repeat || p.key != Key::Esc {
                     continue;
                 }
@@ -477,6 +560,75 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
     end_group(group);
     kb.discard();
     (status, quit)
+}
+
+fn local_double_esc(p: &pupin_ui::input::Press, last: &mut Option<Instant>, now: Instant) -> bool {
+    if p.repeat || p.key != Key::Esc {
+        return false;
+    }
+    if last.is_some_and(|t| now.duration_since(t) <= app::DOUBLE_ESC) {
+        *last = None;
+        return true;
+    }
+    *last = Some(now);
+    false
+}
+
+fn state(app: &App, foreground: Option<&str>) -> State {
+    State { foreground: foreground.unwrap_or("").into(), screen_on: app.light != Light::Off, locked: app.locked(), mirror: app.mirror }
+}
+
+fn state_event(app: &App, foreground: Option<&str>) -> Envelope {
+    Envelope::new(0, Body::State(state(app, foreground)))
+}
+
+fn failure(code: FailureCode, message: &str) -> Body {
+    Body::Failure(Failure { code: code as i32, message: message.into() })
+}
+
+fn apps(app: &App, running: Option<&str>) -> Body {
+    let apps = app.apps.iter().map(|a| megalink_proto::App { id: a.id.clone(), name: a.name.clone(), running: Some(a.id.as_str()) == running }).collect();
+    Body::Apps(megalink_proto::Apps { apps })
+}
+
+/// A control request while the home screen is in front. True when the state changed.
+fn home_request(env: &Envelope, app: &mut App, canvas: &Canvas, text_seq: u64, now: Instant) -> (Body, bool) {
+    match &env.body {
+        Some(Body::StatePull(_)) => (Body::State(state(app, None)), false),
+        Some(Body::AppsPull(_)) => (apps(app, None), false),
+        Some(Body::AppStart(a)) if app.apps.iter().any(|x| x.id == a.id) => match app.launch_blocked() {
+            Some(why) => (failure(FailureCode::Busy, why), false),
+            None => {
+                app.wake(now);
+                app.launch = Some(a.id.clone());
+                (Body::Done(Done {}), false)
+            }
+        },
+        Some(Body::AppStart(_)) => (failure(FailureCode::NotFound, "no such app"), false),
+        Some(Body::AppStop(_)) => (Body::Done(Done {}), false),
+        Some(Body::TextPull(_)) => (Body::Text(Text { available: true, seq: text_seq, text: app.text_dump(canvas) }), false),
+        Some(Body::Mirror(m)) => {
+            let changed = app.set_mirror(m.on, now);
+            (Body::Done(Done {}), changed)
+        }
+        _ => (failure(FailureCode::Unsupported, "not a home screen request"), false),
+    }
+}
+
+/// A control request while `running` has the screen: (reply, state changed, stop the app).
+fn app_request(env: &Envelope, app: &mut App, running: &str, now: Instant) -> (Body, bool, bool) {
+    match &env.body {
+        Some(Body::StatePull(_)) => (Body::State(state(app, Some(running))), false, false),
+        Some(Body::AppsPull(_)) => (apps(app, Some(running)), false, false),
+        Some(Body::AppStart(_)) => (failure(FailureCode::Busy, "an app is running; stop it first"), false, false),
+        Some(Body::AppStop(_)) => (Body::Done(Done {}), false, true),
+        Some(Body::TextPull(_)) => (Body::Text(Text { available: false, seq: 0, text: String::new() }), false, false),
+        Some(Body::Mirror(m)) => {
+            let changed = app.set_mirror(m.on, now);
+            (Body::Done(Done {}), changed, false)
+        }
+        _ => (failure(FailureCode::Unsupported, "not a home screen request"), false, false),
+    }
 }
 
 /// What the app left behind in its process group gets SIGTERM, and SIGKILL a second later.

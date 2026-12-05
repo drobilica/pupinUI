@@ -7,6 +7,8 @@ mod clock;
 mod cmd;
 mod ctl;
 #[cfg(target_os = "linux")]
+mod control;
+#[cfg(target_os = "linux")]
 mod device;
 mod home;
 mod jobs;
