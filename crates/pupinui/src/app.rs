@@ -2,7 +2,6 @@
 //! requests (launch an app, power off, take a screenshot) come out.
 
 use crate::adb::{self, Adb};
-use crate::bluetooth;
 use crate::home::{self, Tile};
 use crate::probes::{About, Bt, Wifi};
 use crate::registry::{self, Source};
@@ -17,7 +16,9 @@ use pupin_gfx::gfx::{Canvas, Rgb, W};
 use pupin_gfx::image::Image;
 use crate::display_link::{DisplayNews, DisplaySettings};
 use crate::power_link::PowerNews;
+use crate::bt_link::BtNews;
 use crate::wifi_link::WifiNews;
+use pupin_engine::api::bluetooth::{self as bt_api, Job as BtJob, Op as BtOp, PromptKind};
 use pupin_engine::api::wifi::{self as wifi_api, Job as WifiJob, Op as WifiOp};
 use pupin_engine::api::display::{self as display_api, Op as DisplayOp, SetBrightness, SetScreenOff, SetTheme};
 use pupin_engine::api::power::{Battery, Shutdown, State as PowerState};
@@ -33,6 +34,8 @@ mod selftest;
 mod terminal;
 
 pub const OFF_AFTER_DIM: Duration = Duration::from_secs(10);
+/// Device names kept for toasts before the list starts over.
+const MAX_NAMES: usize = 256;
 /// The Wi-Fi engine's idle-off time until it has said otherwise.
 const DEFAULT_WIFI_IDLE: u32 = 1800;
 pub const TOAST: Duration = Duration::from_secs(2);
@@ -131,16 +134,12 @@ const BUILTIN_TERMINAL: &str = ":terminal";
 /// The machine's state, read by the host: real sysfs and netlink on the device, made up in
 /// the simulator and tests.
 pub trait Probe {
-    fn bt(&self) -> Bt;
     fn about(&self) -> About;
 }
 
 pub struct RealProbe;
 
 impl Probe for RealProbe {
-    fn bt(&self) -> Bt {
-        crate::probes::bt()
-    }
     fn about(&self) -> About {
         crate::probes::about()
     }
@@ -148,20 +147,11 @@ impl Probe for RealProbe {
 
 /// Fixed answers for the simulator and tests.
 #[derive(Clone)]
-pub struct FakeProbe {
-    pub bt: Bt,
-}
+#[cfg(any(test, feature = "sim"))]
+pub struct FakeProbe;
 
-impl Default for FakeProbe {
-    fn default() -> Self {
-        FakeProbe { bt: Bt::Connected(1) }
-    }
-}
-
-impl Probe for std::rc::Rc<RefCell<FakeProbe>> {
-    fn bt(&self) -> Bt {
-        self.borrow().bt.clone()
-    }
+#[cfg(any(test, feature = "sim"))]
+impl Probe for FakeProbe {
     fn about(&self) -> About {
         About { model: "Simulator".into(), kernel: "6.18.39".into(), mem_free: "259 MB of 446 MB".into(), disk_free: "21 GB of 29 GB".into(), uptime: "1h 6m".into() }
     }
@@ -229,15 +219,17 @@ pub struct App {
     /// The network the password or forget page is about.
     wlan_target: Option<wifi_api::Network>,
     password: String,
-    blue_jobs: Option<Worker<bluetooth::Act, bluetooth::Reply>>,
-    blue: Option<bluetooth::State>,
-    blue_err: Option<String>,
-    blue_doing: Option<String>,
-    /// Devices the last scan found, not paired.
-    blue_found: Vec<bluetooth::Device>,
-    blue_target: Option<bluetooth::Device>,
-    /// The code to type on a keyboard that is pairing.
-    blue_passkey: Option<String>,
+    /// The Bluetooth engine's state; none before it answered.
+    blue: Option<bt_api::State>,
+    blue_unreachable: bool,
+    /// Names of devices seen, for toasts about ones that have left the list.
+    blue_names: HashMap<String, String>,
+    /// Calls for the Bluetooth engine; the main loop sends them.
+    pub bt_calls: Vec<BtOp>,
+    /// The device the forget page is about.
+    blue_target: Option<bt_api::Device>,
+    /// The code typed for a device being paired that asks for one.
+    bt_code: String,
     /// The home screen should end, so that systemd starts the newly installed version.
     pub restart: bool,
     adb_status: adb::Status,
@@ -287,7 +279,6 @@ pub struct Config {
     /// Settings → Updates, offered only with a helper.
     pub updates: Option<Box<dyn Updates>>,
     pub sound: Option<Box<dyn Sound>>,
-    pub bluetooth: Option<Box<dyn bluetooth::Backend>>,
     /// The LED class folder holding the 5 V output switches.
     pub leds: Option<PathBuf>,
     /// The self-test's sound and IR, and where its results go.
@@ -356,13 +347,12 @@ impl App {
             old_wifi_idle_sent: false,
             wlan_target: None,
             password: String::new(),
-            blue_jobs: cfg.bluetooth.map(|b| bluetooth::worker(b, cfg.wake.clone())),
             blue: None,
-            blue_err: None,
-            blue_doing: None,
-            blue_found: Vec::new(),
+            blue_unreachable: false,
+            blue_names: HashMap::new(),
+            bt_code: String::new(),
+            bt_calls: Vec::new(),
             blue_target: None,
-            blue_passkey: None,
             restart: false,
             adb_status: adb::Status::default(),
             computers: Vec::new(),
@@ -591,97 +581,139 @@ impl App {
         }
     }
 
-    fn blue_send(&mut self, act: bluetooth::Act) {
-        use bluetooth::Act;
-        let Some(w) = &mut self.blue_jobs else { return };
-        match &act {
-            Act::Scan => self.blue_doing = Some(text::SCANNING.into()),
-            Act::Power(on) => self.blue_doing = Some((if *on { text::TURNING_ON } else { text::TURNING_OFF }).into()),
-            Act::Pair(d) | Act::Connect(d) => self.blue_doing = Some(text::connecting(&d.name)),
-            Act::Read | Act::Disconnect(_) | Act::Forget(_) | Act::ForgetAll => {}
-        }
-        w.send(act);
+    fn bt_send(&mut self, op: BtOp) {
+        self.bt_calls.push(op);
         self.dirty = true;
     }
 
-    /// The Bluetooth page's list: paired devices, then the ones a scan found.
-    fn blue_list(&self) -> Vec<&bluetooth::Device> {
-        match &self.blue {
-            Some(s) if s.powered => s.devices.iter().chain(&self.blue_found).collect(),
+    /// The Bluetooth engine's state when it has an adapter.
+    fn blue_present(&self) -> Option<&bt_api::State> {
+        self.blue.as_ref().filter(|s| s.present)
+    }
+
+    /// The Bluetooth page's list: paired devices first, then named ones nearby.
+    fn blue_list(&self) -> Vec<&bt_api::Device> {
+        match self.blue_present() {
+            Some(s) if s.radio => s.devices.iter().filter(|d| d.paired || !d.name.is_empty()).collect(),
             _ => Vec::new(),
         }
     }
 
     fn blue_rows(&self) -> usize {
-        if self.blue.is_some() { 1 + self.blue_list().len() } else { 0 }
+        if self.blue_present().is_some() { 1 + self.blue_list().len() } else { 0 }
     }
 
-    fn blue_dev(&self, sel: usize) -> Option<&bluetooth::Device> {
+    fn blue_dev(&self, sel: usize) -> Option<&bt_api::Device> {
         self.blue_list().get(sel.checked_sub(1)?).copied()
     }
 
-    fn blue_reply(&mut self, r: bluetooth::Reply, now: Instant) {
-        use bluetooth::Done;
-        let bluetooth::Reply::Done { done, result, state } = r else {
-            if let bluetooth::Reply::Passkey(code) = r {
-                self.blue_passkey = Some(code);
-                self.dirty = true;
+    fn blue_name(&self, address: &str) -> String {
+        self.blue_names.get(address).cloned().unwrap_or_else(|| address.to_string())
+    }
+
+    /// What the Bluetooth engine is doing, while it works.
+    fn blue_doing(&self) -> Option<String> {
+        let s = self.blue.as_ref()?;
+        Some(match s.job() {
+            BtJob::TurningOn => text::TURNING_ON.into(),
+            BtJob::TurningOff => text::TURNING_OFF.into(),
+            BtJob::Pairing | BtJob::Connecting => text::connecting(&self.blue_name(&s.job_address)),
+            _ if s.scanning => text::SCANNING.into(),
+            _ => return None,
+        })
+    }
+
+    fn blue_prompt(&self) -> Option<&bt_api::Prompt> {
+        self.blue.as_ref()?.prompt.as_ref()
+    }
+
+    /// News from the Bluetooth engine: its state, and jobs finishing, asked for here or elsewhere.
+    pub fn bt_news(&mut self, news: BtNews, now: Instant) {
+        match news {
+            BtNews::State(s) => self.blue_state(s),
+            BtNews::Done(d) if !d.error.is_empty() => self.toast(text::bt_failed(&d.error), true, now),
+            BtNews::Done(d) => match d.job() {
+                BtJob::Pairing | BtJob::Connecting => self.toast(text::wifi_connected(&self.blue_name(&d.address)), false, now),
+                BtJob::Disconnecting => self.toast(text::disconnected(&self.blue_name(&d.address)), false, now),
+                BtJob::Forgetting => self.toast(text::forgot(&self.blue_name(&d.address)), false, now),
+                _ => {}
+            },
+            BtNews::Failed(why) => self.toast(text::bt_failed(&why), true, now),
+            BtNews::Unreachable => {
+                self.blue = None;
+                self.blue_unreachable = true;
+                self.bt = Bt::None;
             }
-            return;
-        };
+        }
+        self.dirty = true;
+    }
+
+    fn blue_state(&mut self, s: bt_api::State) {
         let page = self.page_sel(Page::Bluetooth);
-        let picked = page.and_then(|sel| self.blue_dev(sel)).map(|d| d.mac.clone());
-        match (&result, done) {
-            (Err(e), _) => self.toast(text::bt_failed(e), true, now),
-            (Ok(()), Done::Scan(found)) => self.blue_found = found,
-            (Ok(()), Done::Connected(d)) => self.toast(text::wifi_connected(&d.name), false, now),
-            (Ok(()), Done::Disconnected(name)) => self.toast(text::disconnected(&name), false, now),
-            (Ok(()), Done::Forgot(name)) => self.toast(text::forgot(&name), false, now),
-            _ => {}
+        let picked = page.and_then(|sel| self.blue_dev(sel)).map(|d| d.address.clone());
+        let reading = !s.present && s.job() != BtJob::None;
+        if !reading {
+            let connected = s.devices.iter().filter(|d| d.connected).count();
+            self.bt = match &s {
+                s if !s.present => Bt::None,
+                s if !s.radio => Bt::Off,
+                _ if connected > 0 => Bt::Connected(connected),
+                _ => Bt::On,
+            };
         }
-        self.blue_passkey = None;
-        match state {
-            Ok(s) => {
-                self.blue_found.retain(|f| !s.devices.iter().any(|d| d.mac == f.mac));
-                self.blue = Some(s);
-                self.blue_err = None;
-            }
-            Err(e) => {
-                eprintln!("pupinui: bluetooth: {e}");
-                if self.blue.is_some() && result.is_ok() {
-                    self.toast(text::bt_failed(&e), true, now);
-                }
-                self.blue_err = Some(e);
-            }
+        if self.blue_names.len() > MAX_NAMES {
+            self.blue_names.clear();
         }
+        for d in s.devices.iter().filter(|d| !d.name.is_empty()) {
+            self.blue_names.insert(d.address.clone(), d.name.clone());
+        }
+        if s.prompt != self.blue.as_ref().and_then(|b| b.prompt.clone()) {
+            self.bt_code.clear();
+        }
+        self.blue = Some(s);
+        self.blue_unreachable = false;
         if let Some(sel) = page {
-            let found = picked.and_then(|m| self.blue_list().iter().position(|d| d.mac == m)).map(|i| i + 1);
+            let found = picked.and_then(|a| self.blue_list().iter().position(|d| d.address == a)).map(|i| i + 1);
             let sel = found.unwrap_or(sel).min(self.blue_rows().saturating_sub(1));
             self.set_page_sel(Page::Bluetooth, sel);
         }
-        self.bt = self.probe.bt();
-        self.dirty = true;
     }
 
     fn blue_pick(&mut self, sel: usize) {
         let Some(d) = self.blue_dev(sel).cloned() else { return };
-        let act = match (d.paired, d.connected) {
-            (false, _) => bluetooth::Act::Pair(d),
-            (true, false) => bluetooth::Act::Connect(d),
-            (true, true) => bluetooth::Act::Disconnect(d),
-        };
-        self.blue_send(act);
+        let address = d.address;
+        self.bt_send(match (d.paired, d.connected) {
+            (false, _) => BtOp::Pair(bt_api::Pair { address, confirm: false, code: None }),
+            (true, false) => BtOp::Connect(bt_api::Connect { address }),
+            (true, true) => BtOp::Disconnect(bt_api::Disconnect { address }),
+        });
+    }
+
+    fn bt_answer(&mut self, accept: bool, code: String) {
+        self.bt_send(BtOp::Answer(bt_api::Answer { accept, code }));
+    }
+
+    /// A device being paired wants its code typed here; the Bluetooth page takes it.
+    fn bt_typing(&self) -> bool {
+        self.blue_prompt().is_some_and(|p| matches!(p.kind(), PromptKind::EnterPin | PromptKind::EnterPasskey))
+    }
+
+    /// Typing the code: every character key types, digits too; Esc refuses.
+    fn bt_code_key(&mut self, k: Key) {
+        match k {
+            Key::Esc => self.bt_answer(false, String::new()),
+            Key::Back => _ = self.bt_code.pop(),
+            Key::Enter if !self.bt_code.is_empty() => {
+                let code = std::mem::take(&mut self.bt_code);
+                self.bt_answer(true, code);
+            }
+            Key::Char(c) if !c.is_control() && self.bt_code.chars().count() < 16 => self.bt_code.push(c),
+            _ => {}
+        }
     }
 
     /// Answers from background commands.
     fn take_jobs(&mut self, now: Instant) {
-        for r in self.blue_jobs.as_mut().map(Worker::take).unwrap_or_default() {
-            self.blue_reply(r, now);
-        }
-        if self.blue_doing.is_some() && !self.blue_jobs.as_ref().is_some_and(Worker::busy) {
-            self.blue_doing = None;
-            self.dirty = true;
-        }
         for r in self.sound.as_mut().map(Worker::take).unwrap_or_default() {
             self.sound_reply(r, now);
         }
@@ -692,7 +724,7 @@ impl App {
 
     #[cfg(test)]
     fn jobs_busy(&self) -> bool {
-        self.sound.as_ref().is_some_and(Worker::busy) || self.blue_jobs.as_ref().is_some_and(Worker::busy) || self.st_jobs.as_ref().is_some_and(Worker::busy)
+        self.sound.as_ref().is_some_and(Worker::busy) || self.st_jobs.as_ref().is_some_and(Worker::busy)
     }
 
     fn upd_page_open(&self) -> bool {
@@ -937,7 +969,7 @@ impl App {
             if c.1 == Page::Wifi && self.wlan_unreachable {
                 c.1 = Page::Missing(text::WIFI);
             }
-            if c.1 == Page::Bluetooth && self.blue_jobs.is_none() {
+            if c.1 == Page::Bluetooth && self.blue_unreachable {
                 c.1 = Page::Missing(text::BLUETOOTH);
             }
             if c.1 == Page::Ports && (0..PORTS.len()).any(|i| self.port_on(i).is_none()) {
@@ -1026,7 +1058,6 @@ impl App {
         let t = clock::now();
         self.clock = clock::hhmm(&t);
         self.minute_at = now + Duration::from_secs(clock::to_next_minute(&t));
-        self.bt = self.probe.bt();
         self.battery_alarms(now);
         self.dirty = true;
     }
@@ -1252,7 +1283,7 @@ impl App {
         self.rescan();
         self.sel = 0;
         self.wifi_send(WifiOp::Reset(wifi_api::Reset {}));
-        self.blue_send(bluetooth::Act::ForgetAll);
+        self.bt_send(BtOp::Reset(bt_api::Reset {}));
         self.pop();
         self.toast(text::RESET_DONE, false, now);
     }
@@ -1575,16 +1606,13 @@ impl App {
                         if page == Page::Wifi {
                             self.wifi_send(WifiOp::Refresh(wifi_api::Refresh {}));
                         }
-                        if page == Page::Bluetooth {
-                            self.blue_found.clear();
-                            self.blue_send(bluetooth::Act::Read);
-                        }
                     }
                     Key::Esc | Key::Left => self.pop(),
                     _ => {}
                 }
             }
             Screen::Page { page: Page::WifiPassword, .. } => self.password_key(k, now),
+            Screen::Page { page: Page::Bluetooth, .. } if self.bt_typing() => self.bt_code_key(k),
             Screen::Page { page, sel } => self.page_key(page, sel, k.letter_arrows(), now),
             Screen::SelfTest => self.st_key(k.letter_arrows(), now),
             Screen::Countdown { .. } | Screen::Stopping { .. } | Screen::Locked | Screen::Terminal => {}
@@ -1669,6 +1697,14 @@ impl App {
         if page == Page::About && matches!(k, Key::Enter | Key::Right) {
             return self.st_open();
         }
+        if page == Page::Bluetooth && self.blue_prompt().is_some_and(|p| p.kind() == PromptKind::Confirm) {
+            match k {
+                Key::Enter | Key::Right => self.bt_answer(true, String::new()),
+                Key::Esc | Key::Left => self.bt_answer(false, String::new()),
+                _ => {}
+            }
+            return;
+        }
         if page == Page::WifiForget || page == Page::BtForget {
             match k {
                 Key::Enter | Key::Right => {
@@ -1676,7 +1712,7 @@ impl App {
                         self.wifi_send(WifiOp::Forget(wifi_api::Forget { ssid: n.ssid }));
                     }
                     if let Some(d) = self.blue_target.take().filter(|_| page == Page::BtForget) {
-                        self.blue_send(bluetooth::Act::Forget(d));
+                        self.bt_send(BtOp::Forget(bt_api::Forget { address: d.address }));
                     }
                     self.pop();
                 }
@@ -1775,10 +1811,10 @@ impl App {
                     self.stack.push(Screen::Page { page: Page::WifiForget, sel: 0 });
                 }
             }
-            Page::Bluetooth if k == SCAN_KEY => self.blue_send(bluetooth::Act::Scan),
+            Page::Bluetooth if k == SCAN_KEY => self.bt_send(BtOp::Scan(bt_api::Scan { seconds: 0 })),
             Page::Bluetooth if sel == 0 && matches!(k, Key::Left | Key::Right | Key::Enter) => {
-                if let Some(on) = self.blue.as_ref().map(|s| !s.powered) {
-                    self.blue_send(bluetooth::Act::Power(on));
+                if let Some(on) = self.blue_present().map(|s| !s.radio) {
+                    self.bt_send(BtOp::SetRadio(bt_api::SetRadio { on }));
                 }
             }
             Page::Bluetooth if matches!(k, Key::Enter | Key::Right) => self.blue_pick(sel),
@@ -1838,9 +1874,11 @@ impl App {
                 },
             },
             Screen::Page { page: Page::WifiPassword, .. } => vec![],
-            Screen::Page { page: Page::Bluetooth, sel } => match (sel, &self.blue) {
+            Screen::Page { page: Page::Bluetooth, .. } if self.bt_typing() => vec![],
+            Screen::Page { page: Page::Bluetooth, .. } if self.blue_prompt().is_some_and(|p| p.kind() == PromptKind::Confirm) => vec![soft(text::NO, Key::Esc), soft(text::YES, Key::Enter)],
+            Screen::Page { page: Page::Bluetooth, sel } => match (sel, self.blue_present()) {
                 (_, None) => vec![BACK],
-                (0, Some(s)) if s.powered => vec![BACK, soft(text::SCAN, SCAN_KEY), soft(text::CHANGE, Key::Right)],
+                (0, Some(s)) if s.radio => vec![BACK, soft(text::SCAN, SCAN_KEY), soft(text::CHANGE, Key::Right)],
                 (0, Some(_)) => vec![BACK, soft(text::CHANGE, Key::Right)],
                 _ => match self.blue_dev(sel) {
                     Some(d) if d.connected => vec![BACK, danger(text::FORGET, FORGET_KEY), soft(text::DISCONNECT, Key::Enter)],
@@ -2313,15 +2351,27 @@ impl App {
     }
 
     fn draw_bluetooth(&self, c: &mut Canvas, th: &Theme, sel: usize) {
-        let Some(s) = &self.blue else {
-            return self.draw_loading(c, th, text::NO_BLUETOOTH, self.blue_err.as_deref());
+        let Some(s) = self.blue_present() else {
+            let reading = self.blue.as_ref().is_none_or(|s| s.job() != BtJob::None);
+            return self.draw_loading(c, th, text::NO_BLUETOOTH, (!reading).then_some(text::NO_ADAPTER));
         };
+        if let Some(p) = s.prompt.as_ref().filter(|_| self.bt_typing()) {
+            let f = &fonts().s;
+            f.draw(c, IN_X, IN_Y, &ui::fit_chars(&text::bt_code_for(&self.blue_name(&p.address)), 38), th.text);
+            let shown: String = self.bt_code.chars().chain(['_']).collect();
+            let b = ui::select_box(c, th, IN_X, IN_Y + 2 * CELL_H, IN_W, CELL_H, true, false);
+            f.draw(c, IN_X + 4, IN_Y + 2 * CELL_H, &shown, b.fg);
+            f.draw(c, IN_X, IN_Y + 4 * CELL_H, text::BT_CODE_HINT, th.dim);
+            return;
+        }
         let connected = s.devices.iter().filter(|d| d.connected).count();
-        let (line, col) = match (&self.blue_passkey, &self.blue_doing) {
-            (Some(code), _) => (text::type_passkey(code), th.accent),
-            (None, Some(d)) => (d.clone(), th.live),
-            _ if !s.powered => (text::BT_IS_OFF.into(), th.dim),
-            _ => (text::bt_status(s.devices.len(), connected), if connected > 0 { th.live } else { th.dim }),
+        let paired = s.devices.iter().filter(|d| d.paired).count();
+        let (line, col) = match (s.prompt.as_ref(), self.blue_doing()) {
+            (Some(p), _) if p.kind() == PromptKind::Show => (text::type_passkey(&p.code), th.accent),
+            (Some(p), _) if p.kind() == PromptKind::Confirm => (text::bt_confirm(&p.code), th.accent),
+            (_, Some(d)) => (d, th.live),
+            _ if !s.radio => (text::BT_IS_OFF.into(), th.dim),
+            _ => (text::bt_status(paired, connected), if connected > 0 { th.live } else { th.dim }),
         };
         let list = self.blue_list();
         let rows: Vec<Row> = list
@@ -2332,7 +2382,7 @@ impl App {
                 d => Row { label: &d.name, right: text::NEW, right_tone: Tone::Dim },
             })
             .collect();
-        self.draw_switch_list(c, th, sel, text::BLUETOOTH, s.powered, (&line, col), &rows, text::NO_DEVICES);
+        self.draw_switch_list(c, th, sel, text::BLUETOOTH, s.radio, (&line, col), &rows, text::NO_DEVICES);
     }
 
     fn draw_prompt(&self, c: &mut Canvas, th: &Theme, p: &adb::Prompt) {
@@ -2429,8 +2479,7 @@ fn duration_text(secs: u32) -> String {
 fn tool_for(page: &str) -> &'static str {
     match page {
         text::SOUND => "wpctl",
-        text::WIFI => "pupinos-system",
-        _ => "bluetoothctl",
+        _ => "pupinos-system",
     }
 }
 
@@ -2460,13 +2509,15 @@ pub fn save_screenshot(c: &Canvas) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bt_link::FakeBt;
     use crate::wifi_link::FakeWifi;
     use std::rc::Rc;
 
     struct T {
         app: App,
-        /// Answers the app's Wi-Fi calls in `settle`.
+        /// Answer the app's Wi-Fi and Bluetooth calls in `settle`.
         wifi: Option<Rc<RefCell<FakeWifi>>>,
+        bt: Option<Rc<RefCell<FakeBt>>>,
         root: PathBuf,
         t0: Instant,
     }
@@ -2494,19 +2545,17 @@ mod tests {
         }
         let dirs = Dirs::under(&root.join("run"));
         dirs.create().unwrap();
-        let probe = Rc::new(RefCell::new(FakeProbe::default()));
         let t0 = Instant::now();
         let cfg = Config {
             settings: Settings::default(),
             settings_path: Some(root.join("settings.txt")),
             sources: vec![Source::native(&appdir)],
             dirs: Some(dirs),
-            probe: Box::new(probe.clone()),
+            probe: Box::new(FakeProbe),
             adb,
             megalink: None,
             updates: None,
             sound: None,
-            bluetooth: None,
             leds: None,
             selftest: None,
             selftest_file: Some(root.join("state/selftest.txt")),
@@ -2515,7 +2564,7 @@ mod tests {
         };
         let mut app = App::new(cfg, t0);
         app.power_news(PowerNews::State(sample_power()), t0);
-        T { app, wifi: None, root, t0 }
+        T { app, wifi: None, bt: None, root, t0 }
     }
 
     fn names(app: &App) -> Vec<&str> {
@@ -3100,6 +3149,12 @@ mod tests {
                 t.app.wifi_news(n, now);
             }
         }
+        while let Some(fake) = t.bt.as_ref().filter(|_| !t.app.bt_calls.is_empty()) {
+            let news: Vec<BtNews> = std::mem::take(&mut t.app.bt_calls).into_iter().flat_map(|op| fake.borrow_mut().call(op)).collect();
+            for n in news {
+                t.app.bt_news(n, now);
+            }
+        }
     }
 
     #[derive(Clone, Default)]
@@ -3442,9 +3497,8 @@ mod tests {
     #[test]
     fn reset_restores_defaults_and_forgets_networks_and_pairings() {
         let (mut t, wifi) = with_wifi("reset");
-        let bt = FakeBt::default();
-        bt.0.lock().unwrap().state = bluetooth::State { powered: true, devices: vec![dev(BUDS, "Earbuds Pro", true, false), dev(KEYS, "Travel Keyboard", true, true)] };
-        t.app.blue_jobs = Some(bluetooth::worker(Box::new(bt.clone()), crate::jobs::no_wake()));
+        let bt = Rc::new(RefCell::new(FakeBt::default()));
+        t.bt = Some(bt.clone());
         let now = t.t0;
         t.app.display.theme = 1;
         t.app.settings.bridge = true;
@@ -3456,12 +3510,8 @@ mod tests {
         assert_eq!((t.app.display.theme, t.app.settings.bridge), (DisplaySettings::default().theme, true), "USB/bridge developer state kept");
         assert_eq!(t.app.display_calls, DisplaySettings::default().ops(), "the display engine is reset too");
         assert_eq!(names(&t.app), ["Settings", "Terminal", "A"]);
-        let start = Instant::now();
-        while !bt.0.lock().unwrap().state.devices.is_empty() && start.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
         assert_eq!(wifi.borrow().forgot, ["all"], "the Wi-Fi engine forgets every network");
-        assert!(bt.0.lock().unwrap().state.devices.is_empty());
+        assert!(bt.borrow().calls.contains(&"reset".to_string()), "the Bluetooth engine forgets every pairing");
         assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| !e && m == text::RESET_DONE));
     }
 
@@ -3530,129 +3580,104 @@ mod tests {
         assert!(screen_text(&t.app).contains("NetworkManager is not running"));
     }
 
-    #[derive(Default)]
-    struct BtState {
-        state: bluetooth::State,
-        nearby: Vec<bluetooth::Device>,
-        calls: Vec<String>,
-    }
+    const BUDS: &str = FakeBt::BUDS;
+    const KEYS: &str = FakeBt::KEYBOARD;
 
-    #[derive(Clone, Default)]
-    struct FakeBt(std::sync::Arc<std::sync::Mutex<BtState>>);
-
-    impl FakeBt {
-        fn set(&self, mac: &str, f: impl Fn(&mut bluetooth::Device)) {
-            let mut s = self.0.lock().unwrap();
-            s.state.devices.iter_mut().filter(|d| d.mac == mac).for_each(f);
-        }
-    }
-
-    impl bluetooth::Backend for FakeBt {
-        fn read(&self) -> std::io::Result<bluetooth::State> {
-            Ok(self.0.lock().unwrap().state.clone())
-        }
-        fn scan(&self) -> std::io::Result<Vec<bluetooth::Device>> {
-            let s = self.0.lock().unwrap();
-            Ok(s.nearby.iter().filter(|n| !s.state.devices.iter().any(|d| d.mac == n.mac)).cloned().collect())
-        }
-        fn set_power(&self, on: bool) -> std::io::Result<()> {
-            self.0.lock().unwrap().state.powered = on;
-            Ok(())
-        }
-        fn pair(&self, mac: &str, passkey: &dyn Fn(String)) -> std::io::Result<()> {
-            passkey("482913".into());
-            let mut s = self.0.lock().unwrap();
-            s.calls.push(format!("pair {mac}"));
-            let mut d = s.nearby.iter().find(|d| d.mac == mac).cloned().unwrap();
-            d.paired = true;
-            d.connected = true;
-            s.state.devices.push(d);
-            Ok(())
-        }
-        fn connect(&self, mac: &str) -> std::io::Result<()> {
-            self.0.lock().unwrap().calls.push(format!("connect {mac}"));
-            self.set(mac, |d| d.connected = true);
-            Ok(())
-        }
-        fn disconnect(&self, mac: &str) -> std::io::Result<()> {
-            self.0.lock().unwrap().calls.push(format!("disconnect {mac}"));
-            self.set(mac, |d| d.connected = false);
-            Ok(())
-        }
-        fn remove(&self, mac: &str) -> std::io::Result<()> {
-            let mut s = self.0.lock().unwrap();
-            s.calls.push(format!("remove {mac}"));
-            s.state.devices.retain(|d| d.mac != mac);
-            Ok(())
-        }
-    }
-
-    const BUDS: &str = "F4:93:9F:5D:E0:45";
-    const KEYS: &str = "C8:2A:DD:10:77:3E";
-
-    fn dev(mac: &str, name: &str, paired: bool, connected: bool) -> bluetooth::Device {
-        bluetooth::Device { mac: mac.into(), name: name.into(), paired, connected }
-    }
-
-    fn with_bt(tag: &str) -> (T, FakeBt) {
+    fn with_bt(tag: &str) -> (T, Rc<RefCell<FakeBt>>) {
         let mut t = setup(tag, &["A"]);
-        let fake = FakeBt::default();
-        {
-            let mut s = fake.0.lock().unwrap();
-            s.state = bluetooth::State { powered: true, devices: vec![dev(BUDS, "Earbuds Pro", true, false)] };
-            s.nearby = vec![dev(BUDS, "Earbuds Pro", false, false), dev(KEYS, "Travel Keyboard", false, false)];
-        }
-        t.app.blue_jobs = Some(bluetooth::worker(Box::new(fake.clone()), crate::jobs::no_wake()));
+        let fake = Rc::new(RefCell::new(FakeBt::default()));
+        t.bt = Some(fake.clone());
         let now = t.t0;
+        t.app.bt_news(BtNews::State(fake.borrow().state()), now);
         open_category(&mut t, Page::Bluetooth, now);
         (t, fake)
     }
 
-    fn select_dev(t: &mut T, mac: &str) {
-        let i = t.app.blue_list().iter().position(|d| d.mac == mac).unwrap();
+    fn select_dev(t: &mut T, address: &str) {
+        let i = t.app.blue_list().iter().position(|d| d.address == address).unwrap();
         t.app.set_top(Screen::Page { page: Page::Bluetooth, sel: i + 1 });
     }
 
+    fn feed_bt(t: &mut T, news: Vec<BtNews>) {
+        for n in news {
+            t.app.bt_news(n, t.t0);
+        }
+    }
+
     #[test]
-    fn bluetooth_scans_pairs_with_a_passkey_and_connects() {
+    fn bluetooth_scans_pairs_with_a_shown_code_and_connects() {
         let (mut t, fake) = with_bt("bt");
         let now = t.t0;
         let text = screen_text(&t.app);
         assert!(text.contains("Earbuds Pro") && text.contains("Paired") && text.contains("1 paired, 0 connected"), "{text}");
         t.app.key(Key::Char('6'), now);
-        assert!(screen_text(&t.app).contains("Scanning"));
         settle(&mut t, now);
         let text = screen_text(&t.app);
         assert!(text.contains("Travel Keyboard") && text.contains("New"), "{text}");
         assert_eq!(text.matches("Earbuds Pro").count(), 1, "a paired device is listed once");
+        assert!(!t.app.blue_list().iter().any(|d| d.name.is_empty()), "devices without a name stay off the list");
         select_dev(&mut t, KEYS);
         t.app.key(Key::Char('8'), now);
-        let (t0, mut shown) = (Instant::now(), String::new());
-        while shown.is_empty() && t0.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(1));
-            let took = t.app.blue_jobs.as_mut().unwrap().take();
-            for r in took {
-                let key = matches!(r, bluetooth::Reply::Passkey(_));
-                t.app.blue_reply(r, now);
-                if key {
-                    shown = screen_text(&t.app);
-                }
-            }
-        }
-        assert!(shown.contains("Code 482913: on a keyboard"), "{shown}");
         settle(&mut t, now);
-        assert!(t.app.blue_passkey.is_none());
-        let text = screen_text(&t.app);
-        assert!(text.contains("Connected to Travel Keyboard") && !text.contains("New"), "{text}");
-        assert_eq!(t.app.blue_dev(match t.app.top() { Screen::Page { sel, .. } => sel, _ => 0 }).map(|d| d.mac.as_str()), Some(KEYS));
+        assert!(screen_text(&t.app).contains("Code 482913: on a keyboard"), "{}", screen_text(&t.app));
+        let done = fake.borrow_mut().finish_pairing("");
+        feed_bt(&mut t, done);
+        assert!(screen_text(&t.app).contains("Connected to Travel Keyboard"));
+        assert!(t.app.blue_list().iter().any(|d| d.address == KEYS && d.paired && d.connected));
+        assert_eq!(t.app.blue_dev(match t.app.top() { Screen::Page { sel, .. } => sel, _ => 0 }).map(|d| d.address.as_str()), Some(KEYS));
         select_dev(&mut t, BUDS);
         t.app.key(Key::Enter, now);
         settle(&mut t, now);
         select_dev(&mut t, KEYS);
         t.app.key(Key::Enter, now);
         settle(&mut t, now);
-        assert_eq!(fake.0.lock().unwrap().calls, [format!("pair {KEYS}"), format!("connect {BUDS}"), format!("disconnect {KEYS}")]);
+        assert_eq!(fake.borrow().calls, ["scan".to_string(), format!("pair {KEYS}"), format!("connect {BUDS}"), format!("disconnect {KEYS}")]);
         assert!(screen_text(&t.app).contains("Disconnected Travel Keyboard"));
+        assert_eq!(t.app.bt, Bt::Connected(1), "the status follows the engine");
+    }
+
+    #[test]
+    fn a_matching_code_is_confirmed_with_yes_or_refused_with_esc() {
+        let (mut t, fake) = with_bt("btconfirm");
+        let now = t.t0;
+        t.app.key(Key::Char('6'), now);
+        settle(&mut t, now);
+        select_dev(&mut t, FakeBt::SPEAKER);
+        t.app.key(Key::Char('8'), now);
+        settle(&mut t, now);
+        assert!(screen_text(&t.app).contains("Same code 731904 on both? Yes/No"), "{}", screen_text(&t.app));
+        t.app.key(Key::Esc, now);
+        settle(&mut t, now);
+        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("refused")));
+        assert_eq!(t.app.top(), Screen::Page { page: Page::Bluetooth, sel: 3 }, "Esc answered; the page stays");
+        t.app.key(Key::Char('8'), now);
+        settle(&mut t, now);
+        t.app.key(Key::Enter, now);
+        settle(&mut t, now);
+        assert!(screen_text(&t.app).contains("Connected to Kitchen Speaker"));
+        assert_eq!(fake.borrow().calls[3..], ["answer true ".to_string(), format!("pair {}", FakeBt::SPEAKER), "answer true ".to_string()][1..]);
+    }
+
+    #[test]
+    fn a_passkey_is_typed_on_its_own_page() {
+        let (mut t, fake) = with_bt("btcode");
+        let now = t.t0;
+        t.app.key(Key::Char('6'), now);
+        settle(&mut t, now);
+        select_dev(&mut t, FakeBt::REMOTE);
+        t.app.key(Key::Char('8'), now);
+        settle(&mut t, now);
+        assert!(matches!(t.app.top(), Screen::Page { page: Page::Bluetooth, .. }), "typing is part of the page");
+        assert!(screen_text(&t.app).contains("Code shown on TV Remote:"));
+        for c in "1234567".chars() {
+            t.app.key(Key::Char(c), now);
+        }
+        t.app.key(Key::Back, now);
+        t.app.key(Key::Enter, now);
+        settle(&mut t, now);
+        assert!(fake.borrow().calls.contains(&"answer true 123456".to_string()));
+        assert!(matches!(t.app.top(), Screen::Page { page: Page::Bluetooth, .. }));
+        assert!(screen_text(&t.app).contains("Connected to TV Remote"));
     }
 
     #[test]
@@ -3663,25 +3688,27 @@ mod tests {
         t.app.key(Key::Char('6'), now);
         assert!(screen_text(&t.app).contains("Forget Earbuds Pro?"));
         t.app.key(Key::Esc, now);
-        assert!(fake.0.lock().unwrap().calls.is_empty());
+        assert!(fake.borrow().calls.is_empty());
         t.app.key(Key::Char('6'), now);
         t.app.key(Key::Enter, now);
         settle(&mut t, now);
-        assert_eq!(fake.0.lock().unwrap().calls, [format!("remove {BUDS}")]);
+        assert_eq!(fake.borrow().calls, [format!("forget {BUDS}")]);
         assert!(screen_text(&t.app).contains("Forgot Earbuds Pro"));
         t.app.set_top(Screen::Page { page: Page::Bluetooth, sel: 0 });
         t.app.key(Key::Right, now);
         settle(&mut t, now);
-        assert!(!fake.0.lock().unwrap().state.powered);
+        assert!(!fake.borrow().radio);
         assert!(screen_text(&t.app).contains("Bluetooth is off."));
+        assert_eq!(t.app.bt, Bt::Off);
     }
 
     #[test]
-    fn without_bluetoothctl_bluetooth_says_not_available() {
+    fn without_the_bluetooth_engine_bluetooth_says_not_available() {
         let mut t = setup("nobt", &["A"]);
         let now = t.t0;
+        t.app.bt_news(BtNews::Unreachable, now);
         open_category(&mut t, Page::Missing(text::BLUETOOTH), now);
-        assert!(screen_text(&t.app).contains("bluetoothctl is not installed"));
+        assert!(screen_text(&t.app).contains("pupinos-system is not installed"));
     }
 
     #[test]
@@ -3689,21 +3716,25 @@ mod tests {
         let (mut t, fake) = with_bt("btlayout");
         let now = t.t0;
         {
-            let mut s = fake.0.lock().unwrap();
-            s.state.devices.push(dev("00:11:22:33:44:55", "A headset with a name far too long for the panel", true, true));
+            let mut s = fake.borrow_mut();
+            s.devices.push(pupin_engine::api::bluetooth::Device { address: "00:11:22:33:44:55".into(), name: "A headset with a name far too long for the panel".into(), paired: true, connected: true, ..Default::default() });
             for i in 0..8 {
-                s.nearby.push(dev(&format!("00:11:22:33:44:{i:02}"), &format!("Speaker {i}"), false, false));
+                s.devices.push(pupin_engine::api::bluetooth::Device { address: format!("00:11:22:33:44:{i:02}"), name: format!("Speaker {i}"), ..Default::default() });
             }
         }
-        t.app.blue_send(bluetooth::Act::Scan);
+        t.app.bt_send(BtOp::Scan(bt_api::Scan { seconds: 0 }));
         settle(&mut t, now);
-        t.app.blue_target = t.app.blue.as_ref().unwrap().devices.last().cloned();
+        t.app.blue_target = t.app.blue_list().last().map(|d| (*d).clone());
         let mut screens: Vec<Screen> = (0..t.app.blue_rows()).map(|sel| Screen::Page { page: Page::Bluetooth, sel }).collect();
         screens.push(Screen::Page { page: Page::BtForget, sel: 0 });
+        let base = t.app.blue.clone().unwrap();
+        let prompts = [None, Some((PromptKind::Show, "482913")), Some((PromptKind::Confirm, "731904")), Some((PromptKind::EnterPasskey, ""))];
         for theme in 0..THEMES.len() {
             t.app.display.theme = theme;
-            for passkey in [None, Some("482913".to_string())] {
-                t.app.blue_passkey = passkey;
+            for p in prompts {
+                let prompt = p.map(|(kind, code)| bt_api::Prompt { address: "00:11:22:33:44:55".into(), name: String::new(), kind: kind as i32, code: code.into() });
+                t.app.blue = Some(bt_api::State { prompt, ..base.clone() });
+                t.app.bt_code = "1234567890123456".into();
                 for s in &screens {
                     t.app.stack = vec![Screen::Home, Screen::Settings { sel: 5 }, *s];
                     let mut c = Canvas::new();
@@ -4032,6 +4063,9 @@ mod tests {
         let (mut t, tones) = with_selftest("selftest");
         let now = t.t0;
         t.app.wifi_news(WifiNews::State(FakeWifi::default().state()), now);
+        let mut bt = FakeBt::default();
+        bt.devices[0].connected = true;
+        t.app.bt_news(BtNews::State(bt.state()), now);
         assert!(t.app.st.is_none() && *tones.lock().unwrap() == 0, "nothing runs until it is started");
         start_selftest(&mut t, now);
         t.app.key_repeat(Key::Enter, now);

@@ -1,4 +1,4 @@
-//! System tools (wpctl, nmcli, bluetoothctl), each call with a time limit. Only worker threads
+//! System tools (wpctl), each call with a time limit. Only worker threads
 //! call these, never the UI loop.
 
 use std::ffi::OsString;
@@ -11,9 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-
-/// Sees all output so far after every read; what it returns is written to stdin.
-pub type Answer<'a> = &'a mut dyn FnMut(&str) -> Option<String>;
 
 #[derive(Clone, Debug)]
 pub struct Tool {
@@ -50,23 +47,19 @@ impl Tool {
     }
 
     pub fn run(&self, args: &[&str], wait: Duration) -> io::Result<String> {
-        self.exec(args, wait, None, None)
+        self.exec(args, wait, None)
     }
 
     /// Runs the tool with `input` on its stdin, which then ends.
     pub fn feed(&self, args: &[&str], wait: Duration, input: &[u8]) -> io::Result<String> {
-        self.exec(args, wait, Some(input), None)
-    }
-
-    pub fn talk(&self, args: &[&str], wait: Duration, answer: Answer) -> io::Result<String> {
-        self.exec(args, wait, None, Some(answer))
+        self.exec(args, wait, Some(input))
     }
 
     /// Output comes back without terminal escapes; a failure carries the tool's first error line.
-    fn exec(&self, args: &[&str], wait: Duration, input: Option<&[u8]>, mut answer: Option<Answer>) -> io::Result<String> {
+    fn exec(&self, args: &[&str], wait: Duration, input: Option<&[u8]>) -> io::Result<String> {
         let mut c = Command::new(&self.argv[0]);
         c.args(&self.argv[1..]).args(args).env("LC_ALL", "C").stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-        c.stdin(if answer.is_some() || input.is_some() { Stdio::piped() } else { Stdio::null() });
+        c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
         crate::registry::reset_signals(&mut c);
         let mut child = c.spawn()?;
         let pid = child.id() as i32;
@@ -89,29 +82,13 @@ impl Tool {
             }
             s
         });
-        let mut stdin = child.stdin.take();
-        if let (Some(text), Some(s)) = (input, stdin.as_mut()) {
+        if let (Some(text), Some(mut s)) = (input, child.stdin.take()) {
             let _ = s.write_all(text);
-        }
-        if answer.is_none() {
-            stdin = None;
         }
         let mut raw = Vec::new();
         if let Some(mut out) = child.stdout.take() {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = out.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&buf[..n]);
-                if let (Some(f), Some(input)) = (answer.as_mut(), stdin.as_mut())
-                    && let Some(reply) = f(&plain(&String::from_utf8_lossy(&raw)))
-                {
-                    let _ = input.write_all(reply.as_bytes());
-                }
-            }
+            let _ = out.read_to_end(&mut raw);
         }
-        drop(stdin);
         drop(stop);
         let _ = timer.join();
         let status = loop {
@@ -189,17 +166,8 @@ mod tests {
     }
 
     #[test]
-    fn answers_a_prompt_on_stdin() {
+    fn input_goes_to_stdin() {
         let sh = Tool::at("sh");
-        let mut asked = 0;
-        let mut f = |out: &str| {
-            (out.contains("(yes/no)") && asked == 0).then(|| {
-                asked += 1;
-                "yes\n".to_string()
-            })
-        };
-        let out = sh.talk(&["-c", "printf 'Confirm (yes/no): '; read a; echo \"got $a\""], Duration::from_secs(5), &mut f).unwrap();
         assert_eq!(sh.feed(&["-c", "read a; echo \"got $a\""], Duration::from_secs(5), b"secret\n").unwrap(), "got secret\n");
-        assert!(out.ends_with("got yes\n"), "{out}");
     }
 }

@@ -35,8 +35,8 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 | Settings | Wi-Fi, Bluetooth (including headphones), brightness, screen-off timer, Wi-Fi off after idle, sound, battery, Ext/Grove 5V (off at boot), Updates, About with a self-test, USB debugging, megaLink, reset settings, power off and reboot |
 | Terminal | a 40x9 shell on the device keyboard |
 
-Settings talks to pupinOS's engines for the battery, display and Wi-Fi, to BlueZ and PipeWire
-through `bluetoothctl` and `wpctl`; Updates uses apt.
+Settings talks to pupinOS's engines for the battery, display, Wi-Fi and Bluetooth, and to
+PipeWire through `wpctl`; Updates uses apt.
 
 ## Later
 
@@ -155,12 +155,12 @@ the simulator answers with sample networks.
 
 *Settings → Bluetooth* turns Bluetooth on and off and lists paired devices, connected or
 not. *Scan* (key 6) looks for new devices for 10 s; Enter pairs a new one, trusts and
-connects it (a keyboard shows the code to type on it), connects a paired one or
-disconnects a connected one. *Forget* removes a pairing after a confirmation. It runs
-`bluetoothctl` one command at a time (`show`, `devices Paired`, `info`, `scan on`, `pair`,
-`trust`, `connect`, `disconnect`, `remove`, `power`); without it the page says *not
-available*. `$PUPINUI_BLUETOOTHCTL` overrides the command; the simulator uses
-`samples/fake-bluetoothctl`.
+connects it, connects a paired one or disconnects a connected one. While pairing, a code to
+type on a keyboard shows on the page; a code to compare asks Yes (Enter) or No (Esc); a
+device that wants a code typed here opens a page to type it. *Forget* removes a pairing after
+a confirmation. The page is a client of pupinOS's Bluetooth engine, so `megalink bluetooth …`
+pairings and prompts show here too; without the engine the page says *not available*. The
+simulator answers with sample devices, one for each kind of prompt.
 
 ## Self-test
 

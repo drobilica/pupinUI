@@ -1,7 +1,7 @@
 //! pupinUI, the pupinOS home screen. GPL-3.0-or-later.
 
 mod adb;
-mod bluetooth;
+mod bt_link;
 mod app;
 mod clock;
 mod cmd;

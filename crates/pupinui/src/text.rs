@@ -332,7 +332,15 @@ pub fn disconnected(name: &str) -> String {
 pub fn bt_failed(e: &dyn std::fmt::Display) -> String {
     format!("Bluetooth: {e}")
 }
-pub const BT_CODE_HERE: &str = "it needs a code typed here, not supported";
+pub const BT_CODE_HINT: &str = "Enter sends, Esc refuses.";
+
+pub fn bt_confirm(code: &str) -> String {
+    format!("Same code {code} on both? Yes/No")
+}
+
+pub fn bt_code_for(name: &str) -> String {
+    format!("Code shown on {name}:")
+}
 
 pub const SELF_TEST: &str = "Self-test";
 pub const START: &str = "Start";

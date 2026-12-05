@@ -1,8 +1,7 @@
-//! What the system is doing: Bluetooth (HCI), memory, disk. Wi-Fi comes from its engine.
+//! What the system is doing: memory, disk, uptime. Wi-Fi and Bluetooth come from their engines.
 //! Each call is a few syscalls; nothing here runs on its own.
 
 use pupin_gfx::sysfs;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wifi {
@@ -18,50 +17,6 @@ pub enum Bt {
     Off,
     On,
     Connected(usize),
-}
-
-fn rfkill_blocked(kind: &str) -> bool {
-    sysfs::class("rfkill").iter().any(|r| {
-        sysfs::text(r.join("type")).as_deref() == Some(kind) && ["soft", "hard"].iter().any(|f| sysfs::text(r.join(f)).as_deref() == Some("1"))
-    })
-}
-
-const BTPROTO_HCI: i32 = 1;
-const HCIGETDEVINFO: libc::c_ulong = 0x8004_48d3;
-const HCIGETCONNLIST: libc::c_ulong = 0x8004_48d4;
-
-pub fn bt() -> Bt {
-    if !std::path::Path::new("/sys/class/bluetooth/hci0").exists() {
-        return Bt::None;
-    }
-    if rfkill_blocked("bluetooth") {
-        return Bt::Off;
-    }
-    // SAFETY: a raw HCI socket, owned by the OwnedFd below.
-    let fd = unsafe { libc::socket(libc::AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
-    if fd < 0 {
-        return Bt::On;
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut info = [0u8; 128];
-    // SAFETY: HCIGETDEVINFO fills a struct hci_dev_info (92 bytes) for dev_id 0 (first two bytes).
-    if unsafe { libc::ioctl(fd.as_raw_fd(), HCIGETDEVINFO as _, info.as_mut_ptr()) } < 0 {
-        return Bt::On;
-    }
-    let flags = u32::from_ne_bytes([info[16], info[17], info[18], info[19]]);
-    if flags & 1 == 0 {
-        return Bt::Off;
-    }
-    let mut req = [0u8; 4 + 8 * 16];
-    req[2..4].copy_from_slice(&8u16.to_ne_bytes());
-    // SAFETY: HCIGETCONNLIST with room for 8 struct hci_conn_info after the header.
-    if unsafe { libc::ioctl(fd.as_raw_fd(), HCIGETCONNLIST as _, req.as_mut_ptr()) } < 0 {
-        return Bt::On;
-    }
-    match u16::from_ne_bytes([req[2], req[3]]) {
-        0 => Bt::On,
-        n => Bt::Connected(n as usize),
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

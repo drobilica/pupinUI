@@ -46,6 +46,7 @@ impl<Q: Send + 'static, A: Send + 'static> Worker<Q, A> {
         }
     }
 
+    #[cfg(test)]
     pub fn busy(&self) -> bool {
         self.pending > 0
     }
