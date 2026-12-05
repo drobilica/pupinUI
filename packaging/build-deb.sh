@@ -5,6 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 target=aarch64-unknown-linux-musl
 cargo build -q --locked --release --target "$target" --no-default-features -p pupinui
+ui=$(dirname "$(cargo metadata -q --locked --format-version 1 | jq -r '.packages[] | select(.name == "pupin-ui") | .manifest_path')")
+[ -f "$ui/LICENSE-MIT" ] || { echo "pupin-ui sources not found (cargo metadata)" >&2; exit 1; }
 ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-${PUPINUI_REV:-1}
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
@@ -21,13 +23,13 @@ for s in preinst postinst prerm postrm; do install -m 755 "packaging/debian/$s" 
   echo
   echo "pupinui (crates/pupinui): GPL-3.0-or-later, see /usr/share/common-licenses/GPL-3."
   echo
-  echo "pupin-ui (crates/pupin-ui), included in the binary:"
+  echo "pupin-ui (https://github.com/drobilica/pupin-sdk), included in the binary:"
   echo
-  cat crates/pupin-ui/LICENSE-MIT
+  cat "$ui/LICENSE-MIT"
   echo
   echo "Spleen fonts, included in the binary:"
   echo
-  cat crates/pupin-ui/assets/fonts/LICENSE.spleen
+  cat "$ui/assets/fonts/LICENSE.spleen"
 } > "$doc/copyright"
 chmod 644 "$doc/copyright"
 size=$(du -sk --exclude=DEBIAN "$root" | cut -f1)

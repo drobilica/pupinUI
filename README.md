@@ -313,14 +313,14 @@ pupinui ctl user@device right right enter wait:500 text shot:home.png
 
 ## Code
 
-| Crate | What | License |
-|---|---|---|
-| `crates/pupin-ui` | framebuffer, fonts, themes, widgets, keyboard, backlight, simulator, bridge; for any app that wants to look the same | MIT |
-| `crates/pupinui` | the home screen, Settings and the Terminal | GPL-3.0-or-later |
+`crates/pupinui` is the home screen, Settings and the Terminal. The drawing, fonts, themes,
+widgets, keyboard, simulator and bridge come from the `pupin-ui` crate in
+[pupin-sdk](https://github.com/drobilica/pupin-sdk), shared with any app that wants to look
+the same.
 
 ## License
 
 pupinUI is [GPL-3.0-or-later](LICENSE). The `pupin-ui` crate is
-[MIT](crates/pupin-ui/LICENSE-MIT); its framebuffer flush and keyboard code come from
+[MIT](https://github.com/drobilica/pupin-sdk/blob/main/LICENSE); its framebuffer flush and keyboard code come from
 zerotag (MIT, © sukoshi1507). The Spleen font is BSD-2-Clause, © Frederic Cambus
-([license](crates/pupin-ui/assets/fonts/LICENSE.spleen)).
+([license](https://github.com/drobilica/pupin-sdk/blob/main/crates/pupin-ui/assets/fonts/LICENSE.spleen)).

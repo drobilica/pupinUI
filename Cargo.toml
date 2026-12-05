@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pupin-ui", "crates/pupinui"]
+members = ["crates/pupinui"]
 default-members = ["crates/pupinui"]
 
 [workspace.package]
