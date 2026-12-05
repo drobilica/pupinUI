@@ -16,7 +16,9 @@ use crate::{clock, text};
 use pupin_gfx::font::fonts;
 use pupin_gfx::gfx::{Canvas, Rgb, W};
 use pupin_gfx::image::Image;
+use crate::display_link::{DisplayNews, DisplaySettings};
 use crate::power_link::PowerNews;
+use pupin_engine::api::display::{self as display_api, Op as DisplayOp, SetBrightness, SetScreenOff, SetTheme};
 use pupin_engine::api::power::{Battery, Shutdown, State as PowerState};
 use pupin_gfx::theme::{THEMES, Theme};
 use pupin_gfx::ui::{self, BACK, CELL_H, IN_H, IN_W, IN_X, IN_Y, PAD, Row, Soft, Status, Tone, danger, soft};
@@ -29,7 +31,6 @@ use std::time::{Duration, Instant};
 mod selftest;
 mod terminal;
 
-pub const DIM_PCT: u8 = 20;
 pub const OFF_AFTER_DIM: Duration = Duration::from_secs(10);
 pub const TOAST: Duration = Duration::from_secs(2);
 pub const DOUBLE_ESC: Duration = Duration::from_millis(400);
@@ -184,6 +185,10 @@ pub fn sample_power() -> PowerState {
 
 pub struct App {
     pub settings: Settings,
+    pub display: DisplaySettings,
+    /// The display engine's last word, shown again when a change fails.
+    display_engine: Option<display_api::State>,
+    old_display_sent: bool,
     settings_path: Option<PathBuf>,
     settings_dirty: bool,
     sources: Vec<Source>,
@@ -260,6 +265,8 @@ pub struct App {
     /// megaLink mirror mode: dimmed, awake, DBG badge, the device's own keys ignored.
     pub mirror: bool,
     pub power: Option<Power>,
+    /// Calls for the display engine; the main loop sends them.
+    pub display_calls: Vec<DisplayOp>,
     /// Save the frame just drawn as a screenshot.
     pub shot: bool,
     st: Option<selftest::Run>,
@@ -311,6 +318,9 @@ impl App {
     pub fn new(cfg: Config, now: Instant) -> App {
         let mut app = App {
             settings: cfg.settings,
+            display: DisplaySettings::default(),
+            display_engine: None,
+            old_display_sent: false,
             settings_path: cfg.settings_path,
             settings_dirty: false,
             sources: cfg.sources,
@@ -377,6 +387,7 @@ impl App {
             dirty: true,
             launch: None,
             power: None,
+            display_calls: Vec::new(),
             shot: false,
             st: None,
             st_player: cfg.selftest.as_ref().is_some_and(|h| h.can_play()),
@@ -918,16 +929,15 @@ impl App {
     }
 
     pub fn theme(&self) -> &'static Theme {
-        &THEMES[self.settings.theme.min(THEMES.len() - 1)]
+        &THEMES[self.display.theme.min(THEMES.len() - 1)]
     }
 
-    /// The backlight level the screen should have now.
-    pub fn backlight(&self) -> u8 {
+    /// The light to ask the display engine for; mirror mode keeps the screen dim.
+    pub fn engine_light(&self) -> display_api::Light {
         match self.light {
-            Light::On if self.mirror => self.settings.brightness.min(DIM_PCT),
-            Light::On => self.settings.brightness,
-            Light::Dim => self.settings.brightness.min(DIM_PCT),
-            Light::Off => 0,
+            Light::On if !self.mirror => display_api::Light::On,
+            Light::On | Light::Dim => display_api::Light::Dim,
+            Light::Off => display_api::Light::Off,
         }
     }
 
@@ -1002,6 +1012,82 @@ impl App {
 
     pub fn battery(&self) -> Option<&Battery> {
         self.power_state.as_ref().and_then(|s| s.battery.as_ref())
+    }
+
+    /// The user's change: shown at once and queued for the display engine.
+    fn set_display(&mut self, op: DisplayOp) {
+        if !self.settings.old_display.is_empty() {
+            self.settings.old_display.forget_set(&op);
+            self.settings_dirty = true;
+        }
+        self.queue_display(op);
+    }
+
+    fn queue_display(&mut self, op: DisplayOp) {
+        self.display.apply(&op);
+        self.display_calls.push(op);
+        self.dirty = true;
+    }
+
+    /// News from the display engine: its settings, and the light when someone else set it.
+    pub fn display_news(&mut self, news: DisplayNews, now: Instant) {
+        match news {
+            DisplayNews::Settled(s) => self.engine_display(s),
+            DisplayNews::Changed(s) => {
+                let light = s.light();
+                self.engine_display(s);
+                self.follow_light(light, now);
+            }
+            DisplayNews::Failed(why) => {
+                if let Some(s) = &self.display_engine {
+                    self.display.adopt(s);
+                }
+                self.old_display_sent = false;
+                self.toast(why, true, now);
+            }
+            DisplayNews::Unreachable => self.old_display_sent = false,
+        }
+        self.dirty = true;
+    }
+
+    fn engine_display(&mut self, s: display_api::State) {
+        self.display.adopt(&s);
+        self.hand_over_old_display_settings(&s);
+        self.display_engine = Some(s);
+    }
+
+    /// Settings kept by an older pupinUI go to the engine; they leave settings.txt once the
+    /// engine has them.
+    fn hand_over_old_display_settings(&mut self, s: &display_api::State) {
+        if self.settings.old_display.is_empty() {
+            return;
+        }
+        self.settings.old_display.forget_held(s);
+        if self.settings.old_display.is_empty() {
+            self.settings_dirty = true;
+            self.save_settings();
+        } else if !self.old_display_sent {
+            self.old_display_sent = true;
+            for op in self.settings.old_display.ops() {
+                self.queue_display(op);
+            }
+        }
+    }
+
+    /// Someone else set the light, e.g. `megalink display light off`; a remote "on" counts as
+    /// activity.
+    fn follow_light(&mut self, light: display_api::Light, now: Instant) {
+        if light == self.engine_light() {
+            return;
+        }
+        match light {
+            display_api::Light::On => {
+                self.last_activity = now;
+                self.set_light(Light::On, now);
+            }
+            display_api::Light::Dim => self.set_light(Light::Dim, now),
+            display_api::Light::Off => self.set_light(Light::Off, now),
+        }
     }
 
     /// News from the power engine: the battery, its alarms, a shutdown starting or failing.
@@ -1149,6 +1235,9 @@ impl App {
         let bridge = self.settings.bridge;
         self.settings = Settings { bridge, ..Settings::default() };
         self.settings_dirty = true;
+        for op in DisplaySettings::default().ops() {
+            self.set_display(op);
+        }
         self.save_settings();
         self.rescan();
         self.sel = 0;
@@ -1220,8 +1309,8 @@ impl App {
         }
         match self.light {
             Light::On => {
-                if !self.mirror && self.settings.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest {
-                    d.push(self.last_activity + Duration::from_secs(u64::from(self.settings.screen_off)));
+                if !self.mirror && self.display.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest {
+                    d.push(self.last_activity + Duration::from_secs(u64::from(self.display.screen_off)));
                 }
                 d.push(self.minute_at);
             }
@@ -1259,7 +1348,7 @@ impl App {
             self.power_failed(&text::POWER_NO_ANSWER, now);
         }
         match self.light {
-            Light::On if !self.mirror && self.settings.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest && now >= self.last_activity + Duration::from_secs(u64::from(self.settings.screen_off)) => {
+            Light::On if !self.mirror && self.display.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest && now >= self.last_activity + Duration::from_secs(u64::from(self.display.screen_off)) => {
                 self.set_light(Light::Dim, now);
                 self.save_settings();
             }
@@ -1377,11 +1466,10 @@ impl App {
         match k {
             Key::BrightnessUp | Key::BrightnessDown => {
                 let step = settings::BRIGHTNESS_STEP;
-                let b = self.settings.brightness;
-                let b = if k == Key::BrightnessUp { b.saturating_add(step) } else { b.saturating_sub(step) };
-                self.settings.brightness = settings::clamp_brightness(b);
-                self.settings_dirty = true;
-                self.toast(text::brightness(self.settings.brightness), false, now);
+                let b = self.display.brightness;
+                let b = settings::clamp_brightness(if k == Key::BrightnessUp { b.saturating_add(step) } else { b.saturating_sub(step) });
+                self.set_display(DisplayOp::SetBrightness(SetBrightness { pct: b.into() }));
+                self.toast(text::brightness(b), false, now);
                 return;
             }
             Key::VolumeUp | Key::VolumeDown | Key::Mute => {
@@ -1639,24 +1727,30 @@ impl App {
         match page {
             Page::Display if matches!(k, Key::Left | Key::Right | Key::Enter) => {
                 let fwd = k != Key::Left;
-                let s = &mut self.settings;
-                match sel {
-                    0 => s.theme = cycle(s.theme, THEMES.len(), fwd),
-                    1 => s.layout = if s.layout == Layout::Grid { Layout::Carousel } else { Layout::Grid },
+                let (d, s) = (&self.display, &mut self.settings);
+                let op = match sel {
+                    0 => DisplayOp::SetTheme(SetTheme { name: THEMES[cycle(d.theme, THEMES.len(), fwd)].name.into() }),
+                    1 => {
+                        s.layout = if s.layout == Layout::Grid { Layout::Carousel } else { Layout::Grid };
+                        self.settings_dirty = true;
+                        return;
+                    }
                     2 => {
-                        let b = if fwd { s.brightness.saturating_add(settings::BRIGHTNESS_STEP) } else { s.brightness.saturating_sub(settings::BRIGHTNESS_STEP) };
-                        s.brightness = settings::clamp_brightness(b);
+                        let b = if fwd { d.brightness.saturating_add(settings::BRIGHTNESS_STEP) } else { d.brightness.saturating_sub(settings::BRIGHTNESS_STEP) };
+                        DisplayOp::SetBrightness(SetBrightness { pct: settings::clamp_brightness(b).into() })
                     }
                     3 => {
-                        let i = settings::SCREEN_OFF.iter().position(|v| *v == s.screen_off).unwrap_or(2);
-                        s.screen_off = settings::SCREEN_OFF[cycle(i, settings::SCREEN_OFF.len(), fwd)];
+                        let i = settings::SCREEN_OFF.iter().position(|v| *v == d.screen_off).unwrap_or(2);
+                        DisplayOp::SetScreenOff(SetScreenOff { seconds: settings::SCREEN_OFF[cycle(i, settings::SCREEN_OFF.len(), fwd)] })
                     }
                     _ => {
                         let i = settings::WIFI_IDLE.iter().position(|v| *v == s.wifi_idle).unwrap_or(2);
                         s.wifi_idle = settings::WIFI_IDLE[cycle(i, settings::WIFI_IDLE.len(), fwd)];
+                        self.settings_dirty = true;
+                        return;
                     }
-                }
-                self.settings_dirty = true;
+                };
+                self.set_display(op);
             }
             Page::Sound if matches!(k, Key::Left | Key::Right | Key::Enter) => {
                 let act = if sel == 0 { sound::Act::Step(k != Key::Left) } else { sound::Act::Mute };
@@ -1964,8 +2058,8 @@ impl App {
         match i {
             0 => self.theme().name.into(),
             1 => (if s.layout == Layout::Grid { text::GRID } else { text::CAROUSEL }).into(),
-            2 => format!("{}%", s.brightness),
-            3 => duration_text(s.screen_off),
+            2 => format!("{}%", self.display.brightness),
+            3 => duration_text(self.display.screen_off),
             _ => duration_text(s.wifi_idle),
         }
     }
@@ -2430,7 +2524,7 @@ mod tests {
         assert_eq!(names(&t.app), ["Settings", "Terminal", "Zeta", "Alpha", "Mid"]);
         let saved = std::fs::read_to_string(t.root.join("settings.txt")).unwrap();
         assert!(saved.contains("order: :settings,:terminal,zeta,alpha,mid"), "{saved}");
-        assert!(saved.contains("theme: Console") && saved.contains("home: grid"));
+        assert!(saved.contains("home: grid") && !saved.contains("theme"), "the display engine keeps the theme");
     }
 
     #[test]
@@ -2526,15 +2620,15 @@ mod tests {
     fn the_screen_dims_then_goes_off_and_the_waking_key_is_swallowed() {
         let mut t = setup("light", &["A"]);
         let t0 = t.t0;
-        t.app.settings.screen_off = 30;
-        assert_eq!(t.app.backlight(), 60);
+        t.app.display.screen_off = 30;
+        assert_eq!(t.app.engine_light(), display_api::Light::On);
         t.app.tick(t0 + Duration::from_secs(29));
         assert_eq!(t.app.light, Light::On);
         assert_eq!(t.app.next_deadline(t0 + Duration::from_secs(29)).map(|d| d <= t0 + Duration::from_secs(30)), Some(true));
         t.app.tick(t0 + Duration::from_secs(30));
-        assert_eq!((t.app.light, t.app.backlight()), (Light::Dim, DIM_PCT));
+        assert_eq!((t.app.light, t.app.engine_light()), (Light::Dim, display_api::Light::Dim));
         t.app.tick(t0 + Duration::from_secs(40));
-        assert_eq!((t.app.light, t.app.backlight()), (Light::Off, 0));
+        assert_eq!((t.app.light, t.app.engine_light()), (Light::Off, display_api::Light::Off));
         assert_eq!(t.app.next_deadline(t0 + Duration::from_secs(40)), None, "nothing is scheduled while off");
         t.app.key(Key::Right, t0 + Duration::from_secs(100));
         assert_eq!(t.app.light, Light::On);
@@ -2723,7 +2817,7 @@ mod tests {
     fn held_key_repeats_do_not_keep_the_screen_awake() {
         let mut t = setup("repeat", &["A", "B", "C", "D", "E"]);
         let t0 = t.t0;
-        t.app.settings.screen_off = 30;
+        t.app.display.screen_off = 30;
         t.app.key(Key::Right, t0);
         t.app.key_repeat(Key::Right, t0 + Duration::from_secs(29));
         assert_eq!(t.app.sel, 2);
@@ -2753,13 +2847,14 @@ mod tests {
         let mut t = setup("dirty", &[]);
         std::fs::write(t.root.join("blocker"), "").unwrap();
         t.app.settings_path = Some(t.root.join("blocker/settings.txt"));
-        t.app.key(Key::BrightnessUp, t.t0);
+        t.app.settings.wifi_idle = 600;
+        t.app.settings_dirty = true;
         t.app.save_settings();
         assert!(t.app.settings_dirty, "still to be saved");
         t.app.settings_path = Some(t.root.join("settings.txt"));
         t.app.save_settings();
         assert!(!t.app.settings_dirty);
-        assert!(std::fs::read_to_string(t.root.join("settings.txt")).unwrap().contains("brightness: 70"));
+        assert!(std::fs::read_to_string(t.root.join("settings.txt")).unwrap().contains("wifi_idle: 600"));
     }
 
     #[test]
@@ -2784,7 +2879,7 @@ mod tests {
     }
 
     #[test]
-    fn display_settings_change_with_arrows_and_save_on_leaving() {
+    fn display_settings_change_with_arrows_and_go_to_their_owners() {
         let mut t = setup("display", &[]);
         let now = t.t0;
         t.app.key(Key::Enter, now);
@@ -2797,9 +2892,75 @@ mod tests {
         assert_eq!(t.app.settings.layout, Layout::Carousel, "softkey 8 changes the value");
         t.app.key(Key::Char('4'), now);
         let saved = std::fs::read_to_string(t.root.join("settings.txt")).unwrap();
-        assert!(saved.contains("theme: Instrument") && saved.contains("home: carousel"), "{saved}");
+        assert!(saved.contains("home: carousel"), "{saved}");
         t.app.key(Key::BrightnessDown, now);
-        assert_eq!(t.app.settings.brightness, 50);
+        assert_eq!(t.app.display.brightness, 50);
+        let theme = DisplayOp::SetTheme(SetTheme { name: "Instrument".into() });
+        assert_eq!(t.app.display_calls, [theme, DisplayOp::SetBrightness(SetBrightness { pct: 50 })], "theme and brightness go to the display engine");
+    }
+
+    fn display_state(theme: &str, light: display_api::Light) -> display_api::State {
+        display_api::State { brightness: 40, screen_off_s: 30, theme: theme.into(), light: light as i32, themes: Vec::new() }
+    }
+
+    #[test]
+    fn the_display_engine_sets_the_theme_and_others_set_the_light() {
+        let mut t = setup("display-news", &[]);
+        let t0 = t.t0;
+        t.app.display_news(DisplayNews::Settled(display_state("Instrument", display_api::Light::On)), t0);
+        assert_eq!((t.app.theme().name, t.app.display.brightness, t.app.display.screen_off), ("Instrument", 40, 30));
+        t.app.display_news(DisplayNews::Changed(display_state("Instrument", display_api::Light::Off)), t0);
+        assert_eq!(t.app.light, Light::Off, "a remote screen-off");
+        let t1 = t0 + Duration::from_secs(100);
+        t.app.display_news(DisplayNews::Changed(display_state("Console", display_api::Light::On)), t1);
+        assert_eq!((t.app.light, t.app.theme().name), (Light::On, "Console"), "a remote wake");
+        t.app.tick(t1 + Duration::from_secs(29));
+        assert_eq!(t.app.light, Light::On, "the wake counts as activity");
+        t.app.display_news(DisplayNews::Settled(display_state("Console", display_api::Light::Off)), t1);
+        assert_eq!(t.app.light, Light::On, "only others' changes move the light");
+        assert!(t.app.display_calls.is_empty());
+    }
+
+    #[test]
+    fn old_display_settings_leave_the_file_once_the_engine_has_them() {
+        let mut t = setup("display-old", &[]);
+        t.app.settings = Settings::parse("theme: Instrument\nhome: carousel\nbrightness: 30\n");
+        let saved = || std::fs::read_to_string(t.root.join("settings.txt")).unwrap_or_default();
+        let state = display_state("Console", display_api::Light::On);
+        t.app.display_news(DisplayNews::Settled(state.clone()), t.t0);
+        let theme = DisplayOp::SetTheme(SetTheme { name: "Instrument".into() });
+        assert_eq!(t.app.display_calls, [theme.clone(), DisplayOp::SetBrightness(SetBrightness { pct: 30 })]);
+        assert_eq!((t.app.theme().name, t.app.display.brightness), ("Instrument", 30));
+        t.app.display_calls.clear();
+        t.app.display_news(DisplayNews::Failed("lost".into()), t.t0);
+        assert_eq!(t.app.theme().name, "Console", "back to what the engine has");
+        t.app.display_news(DisplayNews::Settled(state.clone()), t.t0);
+        assert_eq!(t.app.display_calls.len(), 2, "sent again after a failure");
+        t.app.display_calls.clear();
+        let has_theme = display_api::State { theme: "Instrument".into(), ..state.clone() };
+        t.app.display_news(DisplayNews::Settled(has_theme.clone()), t.t0);
+        assert!(t.app.display_calls.is_empty() && !saved().contains("home: carousel"), "not saved before the engine has all of it");
+        t.app.display_news(DisplayNews::Settled(display_api::State { brightness: 30, ..has_theme }), t.t0);
+        assert!(saved().contains("home: carousel") && !saved().contains("theme") && !saved().contains("brightness"), "{}", saved());
+        t.app.display_news(DisplayNews::Settled(state), t.t0);
+        assert!(t.app.display_calls.is_empty(), "handed over once");
+    }
+
+    #[test]
+    fn a_new_choice_beats_an_old_display_setting() {
+        let mut t = setup("display-newer", &[]);
+        t.app.settings = Settings::parse("brightness: 30\n");
+        t.app.key(Key::BrightnessDown, t.t0);
+        t.app.display_calls.clear();
+        t.app.display_news(DisplayNews::Settled(display_state("Console", display_api::Light::On)), t.t0);
+        assert!(t.app.display_calls.is_empty() && t.app.settings.old_display.is_empty());
+    }
+
+    #[test]
+    fn mirror_mode_asks_for_a_dim_screen() {
+        let mut t = setup("display-mirror", &[]);
+        t.app.set_mirror(true, t.t0);
+        assert_eq!((t.app.light, t.app.engine_light()), (Light::On, display_api::Light::Dim));
     }
 
     #[derive(Default)]
@@ -3041,7 +3202,7 @@ mod tests {
         let now = t.t0;
         settle(&mut t, now);
         for theme in 0..THEMES.len() {
-            t.app.settings.theme = theme;
+            t.app.display.theme = theme;
             for sel in 0..2 {
                 t.app.stack = vec![Screen::Home, Screen::Settings { sel: 0 }, Screen::Page { page: Page::Sound, sel }];
                 let mut c = Canvas::new();
@@ -3276,7 +3437,7 @@ mod tests {
         let (mut t, fake) = with_wifi("wifiidle");
         let t0 = t.t0;
         t.app.stack = vec![Screen::Home];
-        t.app.settings.screen_off = 30;
+        t.app.display.screen_off = 30;
         t.app.settings.wifi_idle = 300;
         t.probe.borrow_mut().wifi = Wifi::Connected("home-ap".into());
         t.app.tick(t0 + Duration::from_secs(30));
@@ -3311,7 +3472,7 @@ mod tests {
         t.app.updates = Some(Box::new(upd.clone()));
         let t0 = t.t0;
         t.app.stack = vec![Screen::Home];
-        t.app.settings.screen_off = 30;
+        t.app.display.screen_off = 30;
         t.app.settings.wifi_idle = 300;
         t.probe.borrow_mut().wifi = Wifi::Connected("home-ap".into());
         t.app.tick(t0 + Duration::from_secs(30));
@@ -3329,7 +3490,7 @@ mod tests {
         let (mut t, fake) = with_wifi("wifiidle2");
         let t0 = t.t0;
         t.app.stack = vec![Screen::Home];
-        t.app.settings.screen_off = 30;
+        t.app.display.screen_off = 30;
         t.probe.borrow_mut().wifi = Wifi::Off;
         fake.0.lock().unwrap().state.radio = false;
         t.app.tick(t0 + Duration::from_secs(30));
@@ -3348,15 +3509,15 @@ mod tests {
         bt.0.lock().unwrap().state = bluetooth::State { powered: true, devices: vec![dev(BUDS, "Earbuds Pro", true, false), dev(KEYS, "Travel Keyboard", true, true)] };
         t.app.blue_jobs = Some(bluetooth::worker(Box::new(bt.clone()), crate::jobs::no_wake()));
         let now = t.t0;
-        t.app.settings.theme = 1;
+        t.app.display.theme = 1;
         t.app.settings.bridge = true;
         t.app.settings.order = vec!["a".into(), ":terminal".into(), ":settings".into()];
         open_category(&mut t, Page::Reset, now);
         assert!(screen_text(&t.app).contains(text::RESET_TITLE));
         t.app.key(Key::Enter, now);
         settle(&mut t, now);
-        let d = Settings::default();
-        assert_eq!((t.app.settings.theme, t.app.settings.bridge), (d.theme, true), "USB/bridge developer state kept");
+        assert_eq!((t.app.display.theme, t.app.settings.bridge), (DisplaySettings::default().theme, true), "USB/bridge developer state kept");
+        assert_eq!(t.app.display_calls, DisplaySettings::default().ops(), "the display engine is reset too");
         assert_eq!(names(&t.app), ["Settings", "Terminal", "A"]);
         let start = Instant::now();
         while (wifi.0.lock().unwrap().forgot.len() < 3 || !bt.0.lock().unwrap().state.devices.is_empty()) && start.elapsed() < Duration::from_secs(2) {
@@ -3417,7 +3578,7 @@ mod tests {
         let mut screens: Vec<Screen> = (0..rows).map(|sel| Screen::Page { page: Page::Wifi, sel }).collect();
         screens.extend([Screen::Page { page: Page::WifiPassword, sel: 0 }, Screen::Page { page: Page::WifiForget, sel: 0 }]);
         for theme in 0..THEMES.len() {
-            t.app.settings.theme = theme;
+            t.app.display.theme = theme;
             for s in &screens {
                 t.app.stack = vec![Screen::Home, Screen::Settings { sel: 4 }, *s];
                 let mut c = Canvas::new();
@@ -3602,7 +3763,7 @@ mod tests {
         let mut screens: Vec<Screen> = (0..t.app.blue_rows()).map(|sel| Screen::Page { page: Page::Bluetooth, sel }).collect();
         screens.push(Screen::Page { page: Page::BtForget, sel: 0 });
         for theme in 0..THEMES.len() {
-            t.app.settings.theme = theme;
+            t.app.display.theme = theme;
             for passkey in [None, Some("482913".to_string())] {
                 t.app.blue_passkey = passkey;
                 for s in &screens {
@@ -3794,7 +3955,7 @@ mod tests {
             Screen::Page { page: Page::Revoke(0), sel: 0 },
         ];
         for theme in 0..THEMES.len() {
-            t.app.settings.theme = theme;
+            t.app.display.theme = theme;
             for on in [false, true] {
                 fake.0.borrow_mut().on = on;
                 t.app.adb_refresh(true);
@@ -3838,7 +3999,7 @@ mod tests {
                     t.app.help = false;
                     t.app.moving = None;
                     t.app.sel = 0;
-                    t.app.settings.theme = theme;
+                    t.app.display.theme = theme;
                     t.app.settings.layout = layout;
                     for k in *walk {
                         t.app.key(*k, now);
@@ -3921,7 +4082,7 @@ mod tests {
         t.app.scan(0x49, now);
         t.app.key(Key::Tab, now);
         assert!(screen_text(&t.app).contains("Keys 2/46"), "Tab: {}", screen_text(&t.app));
-        t.app.settings.screen_off = 15;
+        t.app.display.screen_off = 15;
         t.app.tick(now + Duration::from_secs(600));
         assert_eq!(t.app.light, Light::On, "the screen stays on while the self-test is open");
         t.app.scan(0x10, now + Duration::from_secs(600));
@@ -3943,14 +4104,14 @@ mod tests {
         assert_eq!(phase(&t), Some(Phase::ScreenAsk));
         t.app.key(Key::Enter, now);
         assert_eq!(phase(&t), Some(Phase::Keys));
-        let brightness = t.app.settings.brightness;
+        let brightness = t.app.display.brightness;
         for k in [Key::BrightnessUp, Key::Lock, Key::Help, Key::Char('q'), Key::Char('7')] {
             t.app.key(k, now);
         }
         t.app.key_repeat(Key::Char('w'), now);
         t.app.scan(0x42, now);
         t.app.scan(0x7f, now);
-        assert_eq!(t.app.settings.brightness, brightness, "every key belongs to the picture");
+        assert_eq!(t.app.display.brightness, brightness, "every key belongs to the picture");
         assert_eq!(t.app.top(), Screen::SelfTest);
         assert!(!t.app.help);
         assert!(screen_text(&t.app).contains("Keys 3/46"), "{}", screen_text(&t.app));
@@ -4058,7 +4219,7 @@ mod tests {
         let long = "a very long detail that goes on well past the edge of the panel and further";
         let phases = [Phase::Intro, Phase::ScreenAsk, Phase::Keys, Phase::Sound, Phase::IrAsk, Phase::Ir, Phase::Done(0), Phase::Done(6)];
         for theme in 0..THEMES.len() {
-            t.app.settings.theme = theme;
+            t.app.display.theme = theme;
             for p in phases {
                 let run = t.app.st.as_mut().unwrap();
                 run.phase = p;

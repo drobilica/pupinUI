@@ -21,6 +21,7 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
   readouts. Nothing below 14 px.
 - **Two themes:** *Instrument* (dark panels, amber focus, cyan data) and *Console*
   (phosphor green on black, solid selection bar). Same layout in both; themes are data.
+  The theme chosen here is the system theme, which every pupin app uses too.
 - **Softkeys** on the number row right under the screen (keys 4-8), with labels drawn
   above them.
 - **Starts first.** A system service that needs only the screen and keyboard, so the home
@@ -102,7 +103,8 @@ screen.
 ## Power
 
 After the screen-off time (Settings → Display) the screen dims to 20%, then goes dark 10 s
-later. Any key wakes it, and that key does nothing else. While the screen is off pupinUI
+later. pupinOS's display engine keeps the brightness, screen-off time and theme, and sets the
+backlight; pupinUI asks it for on, dim and off, and follows changes made over megaLink. Any key wakes it, and that key does nothing else. While the screen is off pupinUI
 does no work at all: no timers, no redraws, no file watching. A held key repeats for at
 most 10 s and does not keep the screen on.
 
@@ -259,9 +261,10 @@ echo "18°C 54%" > "$PUPINUI_STATUS_DIR/.weather.tmp" && mv "$PUPINUI_STATUS_DIR
 ## Settings file
 
 `~/.config/pupinui/settings.txt` (or `$XDG_CONFIG_HOME/pupinui`, or `$PUPINUI_CONFIG`),
-one `key: value` per line: `theme`, `home` (`grid`/`carousel`), `brightness` (%),
-`screen_off` (seconds, 0 = never), `wifi_idle` (seconds after the screen goes off until
-Wi-Fi turns off, 0 = never), `order`, `bridge` (`on`/`off`). `key_clicks` is unused.
+one `key: value` per line: `home` (`grid`/`carousel`), `wifi_idle` (seconds after the screen
+goes off until Wi-Fi turns off, 0 = never), `order`, `bridge` (`on`/`off`). `key_clicks` is
+unused. `theme`, `brightness` and `screen_off` from older versions are handed to the display
+engine once.
 
 ## Building
 
@@ -288,7 +291,7 @@ aarch64-unknown-linux-musl`:
 release.
 
 On the device it runs as the normal login user (`pupinui device`), with access to the
-framebuffer, input and backlight.
+framebuffer and input.
 
 ### Package
 

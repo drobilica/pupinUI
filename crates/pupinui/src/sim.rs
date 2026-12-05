@@ -113,6 +113,7 @@ pub fn run() -> Result<(), String> {
         if app.power.take().is_some() {
             app.power_failed(&"not in the simulator", now);
         }
+        app.display_calls.clear();
         if let Some(b) = &bridge {
             b.publish(&canvas, || app.text_dump(&canvas));
         }

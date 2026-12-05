@@ -5,6 +5,7 @@
 use crate::adb;
 use crate::app::{self, App, Config, Light, RealProbe};
 use crate::control::Control;
+use crate::display_link::DisplayLink;
 use crate::power_link::PowerLink;
 use crate::registry;
 use crate::settings::{self, Settings};
@@ -12,7 +13,6 @@ use crate::status::{self, Dirs, Watcher};
 use pupin_gfx::fb::Framebuffer;
 use megalink_proto::{Body, Done, Envelope, Failure, FailureCode, State, Text};
 use pupin_gfx::input::{Keyboard, Source};
-use pupin_gfx::power::Backlight;
 use pupin_gfx::{Canvas, Key};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -160,7 +160,6 @@ pub fn run() -> io::Result<()> {
         eprintln!("pupinui: panel reset: {e}");
     }
     let mut kb = open_keyboard()?;
-    let mut backlight = Backlight::open();
     let cfg = settings::config_dir();
     let settings_path = cfg.join("settings.txt");
     let settings = Settings::load(&settings_path);
@@ -220,6 +219,10 @@ pub fn run() -> io::Result<()> {
     for n in news {
         app.power_news(n, now);
     }
+    let (mut display, news) = DisplayLink::open(now);
+    for n in news {
+        app.display_news(n, now);
+    }
     let mut canvas = Canvas::new();
     let mut lit = app.light;
     let mut link = adb::Link::new(adb::Link::socket_path());
@@ -246,8 +249,11 @@ pub fn run() -> io::Result<()> {
             }
             lit = app.light;
         }
-        if let Some(b) = backlight.as_mut() {
-            b.set(app.backlight());
+        show_light(&mut display, &mut app, now);
+        for op in std::mem::take(&mut app.display_calls) {
+            for n in display.call(op, now) {
+                app.display_news(n, now);
+            }
         }
         if app.light != Light::Off && app.needs_draw() {
             app.draw(&mut canvas);
@@ -274,7 +280,7 @@ pub fn run() -> io::Result<()> {
             if let Some(c) = control.as_mut() {
                 c.broadcast(&state_event(&app, Some(&entry.id)));
             }
-            let (outcome, stop) = launch(&entry, &mut app, dirs.as_ref(), &mut kb, &sigfd, &mut power, &timer, &mut control, &mut backlight);
+            let (outcome, stop) = launch(&entry, &mut app, dirs.as_ref(), &mut kb, &sigfd, &mut power, &timer, &mut control, &mut display);
             kb.rescan();
             if let Err(e) = kb.grab(true) {
                 eprintln!("pupinui: keyboard grab: {e}");
@@ -283,9 +289,7 @@ pub fn run() -> io::Result<()> {
                 eprintln!("pupinui: panel reset: {e}");
             }
             fb.invalidate();
-            if let Some(b) = backlight.as_mut() {
-                b.forget();
-            }
+            display.forget();
             if let Some(b) = bridge.as_mut() {
                 b.keys_discard();
             }
@@ -315,7 +319,7 @@ pub fn run() -> io::Result<()> {
                 last_state = Some(st);
             }
         }
-        let next = [app.next_deadline(now), kb.repeat_at(), power.retry_at(), link.retry_at()].into_iter().flatten().min();
+        let next = [app.next_deadline(now), kb.repeat_at(), power.retry_at(), display.retry_at(), link.retry_at()].into_iter().flatten().min();
         timer.arm(next, now);
         let mut fds = vec![
             pfd(Some(kb.as_raw_fd())),
@@ -328,6 +332,7 @@ pub fn run() -> io::Result<()> {
             pfd(link.fds()[1]),
             pfd(app.term_fd()),
             pfd(power.fd()),
+            pfd(display.fd()),
         ];
         let ctl_at = fds.len();
         fds.extend(control.iter().flat_map(|c| c.fds()).map(|f| pfd(Some(f))));
@@ -402,6 +407,11 @@ pub fn run() -> io::Result<()> {
                 app.power_news(n, now);
             }
         }
+        if ready(10) || display.retry_at().is_some_and(|t| t <= now) {
+            for n in display.poll(now) {
+                app.display_news(n, now);
+            }
+        }
         if ready(6) || ready(7) || link.retry_at().is_some_and(|t| t <= now) {
             for ev in link.poll(now) {
                 app.adb_event(ev, now);
@@ -420,9 +430,8 @@ pub fn run() -> io::Result<()> {
     drop(bridge);
     canvas.px.fill(0);
     let _ = fb.present(&canvas);
-    if let Some(b) = &backlight {
-        b.restore();
-    }
+    display.forget();
+    display.show(pupin_engine::api::display::Light::On, Instant::now());
     result
 }
 
@@ -442,7 +451,7 @@ fn signal_group(group: i32, sig: i32) -> bool {
 /// engine. The app gets SIGTERM, then SIGKILL [`KILL_AFTER`] later, when pupinUI is asked to
 /// stop, the battery is empty or the device shuts down. True when pupinUI should stop.
 #[allow(clippy::too_many_arguments)]
-fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Keyboard, sigfd: &OwnedFd, power: &mut PowerLink, timer: &Timer, control: &mut Option<Control>, backlight: &mut Option<Backlight>) -> (io::Result<ExitStatus>, bool) {
+fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Keyboard, sigfd: &OwnedFd, power: &mut PowerLink, timer: &Timer, control: &mut Option<Control>, display: &mut DisplayLink) -> (io::Result<ExitStatus>, bool) {
     if let Err(e) = kb.grab(false) {
         eprintln!("pupinui: keyboard release: {e}");
     }
@@ -483,18 +492,12 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
                 c.reply(i, &Envelope::new(env.id, body));
                 stop |= quit_app;
                 if changed {
-                    if let Some(b) = backlight.as_mut() {
-                        b.set(app.backlight());
-                    }
+                    show_light(display, app, now);
                     c.broadcast(&state_event(app, Some(&entry.id)));
                 }
             }
-            if app.mirror
-                && !c.has_clients()
-                && app.set_mirror(false, now)
-                && let Some(b) = backlight.as_mut()
-            {
-                b.set(app.backlight());
+            if app.mirror && !c.has_clients() && app.set_mirror(false, now) {
+                show_light(display, app, now);
             }
         }
         if fds[0].revents != 0 && signals(sigfd).iter().any(|s| *s != libc::SIGCHLD) {
@@ -508,9 +511,7 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
             for p in kb.read(now) {
                 if app.mirror && p.source != Source::Remote {
                     if local_double_esc(&p, &mut local_esc, now) && app.set_mirror(false, now) {
-                        if let Some(b) = backlight.as_mut() {
-                            b.set(app.backlight());
-                        }
+                        show_light(display, app, now);
                         if let Some(c) = control.as_mut() {
                             c.broadcast(&state_event(app, Some(&entry.id)));
                         }
@@ -541,6 +542,12 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
     end_group(group);
     kb.discard();
     (status, quit)
+}
+
+fn show_light(display: &mut DisplayLink, app: &mut App, now: Instant) {
+    for n in display.show(app.engine_light(), now) {
+        app.display_news(n, now);
+    }
 }
 
 fn local_double_esc(p: &pupin_gfx::input::Press, last: &mut Option<Instant>, now: Instant) -> bool {

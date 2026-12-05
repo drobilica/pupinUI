@@ -10,6 +10,8 @@ mod ctl;
 mod control;
 #[cfg(target_os = "linux")]
 mod device;
+mod display_link;
+mod engine_link;
 mod home;
 mod jobs;
 mod megalink;
