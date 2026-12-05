@@ -31,7 +31,7 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 | Part | What it does |
 |---|---|
 | Launcher | lists installed apps, starts one, hands it the screen and keyboard, takes them back when it exits |
-| Settings | Wi-Fi, Bluetooth (including headphones), brightness, screen-off timer, Wi-Fi off after idle, sound, battery, Ext/Grove 5V (off at boot), Updates, About with a self-test, USB debugging, reset settings, power off and reboot |
+| Settings | Wi-Fi, Bluetooth (including headphones), brightness, screen-off timer, Wi-Fi off after idle, sound, battery, Ext/Grove 5V (off at boot), Updates, About with a self-test, USB debugging, megaLink, reset settings, power off and reboot |
 | Terminal | a 40x9 shell on the device keyboard |
 
 Settings talks to NetworkManager, BlueZ and PipeWire through `nmcli`, `bluetoothctl` and
@@ -185,7 +185,9 @@ The results show as a list (the selected step's detail below it) and go to
 On pupinOS, *Settings → Developer* turns adbd on and off (off by default; the state lives
 in systemd, not in settings.txt), shows whether a computer is attached, explains the OTG
 switch, and lists approved computers, each of which can be revoked after a confirmation.
-The page is hidden when `/usr/lib/pupinos/adb` is missing.
+The same page switches megaLink on and off (the remote screen, keys and app control used by
+the `megalink` tools in [pupin-sdk](https://github.com/drobilica/pupin-sdk); off by default)
+through `/usr/lib/pupinos/megalink`. The page is hidden when neither helper exists.
 
 While USB debugging is on, pupinUI stays connected to adbd's framework socket
 (`/dev/socket/adbd`). When an unknown computer connects, adbd asks; pupinUI wakes the
@@ -195,8 +197,8 @@ While an app has the screen, or the battery counts down, the question waits; the
 shows "unauthorized" until it is answered. The socket is watched with inotify and
 reconnected after adbd restarts; nothing polls.
 
-In the simulator, `samples/fake-adb` stands in for the helper, and adbd's socket is
-`<runtime>/adbd` (or `$PUPINUI_ADB_SOCKET`).
+In the simulator, `samples/fake-adb` and `samples/fake-megalink` stand in for the helpers,
+and adbd's socket is `<runtime>/adbd` (or `$PUPINUI_ADB_SOCKET`).
 
 ## Apps
 

@@ -228,6 +228,8 @@ pub struct App {
     critical_latched: bool,
     in_app: bool,
     adb: Option<Box<dyn Adb>>,
+    megalink: Option<Box<dyn crate::megalink::Megalink>>,
+    megalink_on: bool,
     updates: Option<Box<dyn Updates>>,
     upd: updates::Status,
     upd_poll: Option<Instant>,
@@ -278,6 +280,13 @@ pub struct App {
     st_file: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DevRow {
+    Usb,
+    Approved,
+    Megalink,
+}
+
 pub struct Config {
     pub settings: Settings,
     pub settings_path: Option<PathBuf>,
@@ -286,6 +295,8 @@ pub struct Config {
     pub probe: Box<dyn Probe>,
     /// USB debugging, offered only with a helper.
     pub adb: Option<Box<dyn Adb>>,
+    /// The megaLink switch, offered only with a helper.
+    pub megalink: Option<Box<dyn crate::megalink::Megalink>>,
     /// Settings → Updates, offered only with a helper.
     pub updates: Option<Box<dyn Updates>>,
     pub sound: Option<Box<dyn Sound>>,
@@ -344,6 +355,8 @@ impl App {
             critical_latched: false,
             in_app: false,
             adb: cfg.adb,
+            megalink: cfg.megalink,
+            megalink_on: false,
             updates: cfg.updates,
             upd: updates::Status::default(),
             upd_poll: None,
@@ -385,6 +398,7 @@ impl App {
         };
         app.refresh_all(now);
         app.adb_refresh(false);
+        app.megalink_refresh();
         app.upd_refresh(now);
         app
     }
@@ -818,6 +832,41 @@ impl App {
         }
     }
 
+    /// The Developer page's rows: USB debugging and its computers, then megaLink.
+    fn dev_rows(&self) -> Vec<DevRow> {
+        let mut v = Vec::new();
+        if self.adb.is_some() {
+            v.extend([DevRow::Usb, DevRow::Approved]);
+        }
+        if self.megalink.is_some() {
+            v.push(DevRow::Megalink);
+        }
+        v
+    }
+
+    fn dev_row(&self, sel: usize) -> Option<DevRow> {
+        self.dev_rows().get(sel).copied()
+    }
+
+    fn megalink_refresh(&mut self) {
+        if let Some(m) = &self.megalink {
+            match m.on() {
+                Ok(on) => self.megalink_on = on,
+                Err(e) => eprintln!("pupinui: megalink status: {e}"),
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn megalink_toggle(&mut self, now: Instant) {
+        if let Some(m) = &self.megalink
+            && let Err(e) = m.set(!self.megalink_on)
+        {
+            self.toast(text::megalink_failed(&e), true, now);
+        }
+        self.megalink_refresh();
+    }
+
     fn adb_toggle(&mut self, now: Instant) {
         let on = !self.adb_on();
         if let Some(a) = &self.adb
@@ -873,7 +922,7 @@ impl App {
                 c.1 = Page::Missing(text::PORTS);
             }
         }
-        if self.adb.is_some() {
+        if self.adb.is_some() || self.megalink.is_some() {
             v.insert(4, (text::DEVELOPER, Page::Developer));
         }
         v
@@ -1424,6 +1473,7 @@ impl App {
                         self.stack.push(Screen::Page { page, sel: 0 });
                         if page == Page::Developer {
                             self.adb_refresh(true);
+                            self.megalink_refresh();
                         }
                         if page == Page::Updates {
                             self.upd_refresh(now);
@@ -1566,7 +1616,7 @@ impl App {
         let rows = match page {
             Page::Display => DISPLAY_OPTS.len(),
             Page::Power => POWER_ROWS.len(),
-            Page::Developer => 2,
+            Page::Developer => self.dev_rows().len(),
             Page::Ports => PORTS.len(),
             Page::Computers => self.computers.len(),
             Page::Updates => self.upd_actions().len(),
@@ -1636,8 +1686,9 @@ impl App {
                 }
             }
             Page::Ports if matches!(k, Key::Left | Key::Right | Key::Enter) => self.port_toggle(sel.min(PORTS.len() - 1), now),
-            Page::Developer if sel == 0 && matches!(k, Key::Left | Key::Right | Key::Enter) => self.adb_toggle(now),
-            Page::Developer if matches!(k, Key::Enter | Key::Right) => {
+            Page::Developer if self.dev_row(sel) == Some(DevRow::Usb) && matches!(k, Key::Left | Key::Right | Key::Enter) => self.adb_toggle(now),
+            Page::Developer if self.dev_row(sel) == Some(DevRow::Megalink) && matches!(k, Key::Left | Key::Right | Key::Enter) => self.megalink_toggle(now),
+            Page::Developer if self.dev_row(sel) == Some(DevRow::Approved) && matches!(k, Key::Enter | Key::Right) => {
                 self.stack.push(Screen::Page { page: Page::Computers, sel: 0 });
                 self.adb_refresh(true);
             }
@@ -1703,7 +1754,7 @@ impl App {
             Screen::Page { page: Page::Ports, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::About, .. } => vec![BACK, soft(text::SELF_TEST, Key::Enter)],
             Screen::SelfTest => self.st_softkeys(),
-            Screen::Page { page: Page::Developer, sel } => vec![BACK, soft(if sel == 0 { text::CHANGE } else { text::OPEN }, Key::Enter)],
+            Screen::Page { page: Page::Developer, sel } => vec![BACK, soft(if self.dev_row(sel) == Some(DevRow::Approved) { text::OPEN } else { text::CHANGE }, Key::Enter)],
             Screen::Page { page: Page::Updates, sel } => match self.upd_actions().get(sel).map(|a| a.2) {
                 Some(UpdAction::Check) => vec![BACK, soft(text::CHECK, Key::Enter)],
                 Some(UpdAction::Install) => vec![BACK, soft(text::INSTALL, Key::Enter)],
@@ -1866,7 +1917,7 @@ impl App {
                 0 => (text::OFF.into(), Tone::Dim),
                 _ => (text::ON.into(), Tone::Live),
             },
-            Page::Developer if self.adb_on() => (text::ON.into(), Tone::Live),
+            Page::Developer if self.adb_on() || self.megalink_on => (text::ON.into(), Tone::Live),
             Page::Developer => (text::OFF.into(), Tone::Dim),
             Page::Coming(_) => (text::COMING.into(), Tone::Dim),
             Page::Missing(_) => (text::NOT_AVAILABLE.into(), Tone::Dim),
@@ -1981,14 +2032,32 @@ impl App {
             }
             Page::Developer => {
                 let on = self.adb_on();
-                let toggle = format!("← {} →", if on { text::ON } else { text::OFF });
+                let onoff = |on: bool| format!("← {} →", if on { text::ON } else { text::OFF });
+                let (usb, ml) = (onoff(on), onoff(self.megalink_on));
                 let count = self.computers.len().to_string();
-                let rows = [Row { label: text::USB_DEBUGGING, right: &toggle, right_tone: Tone::Live }, Row { label: text::APPROVED, right: &count, right_tone: Tone::Dim }];
+                let dev = self.dev_rows();
+                let rows: Vec<Row> = dev
+                    .iter()
+                    .map(|r| match r {
+                        DevRow::Usb => Row { label: text::USB_DEBUGGING, right: &usb, right_tone: Tone::Live },
+                        DevRow::Approved => Row { label: text::APPROVED, right: &count, right_tone: Tone::Dim },
+                        DevRow::Megalink => Row { label: text::MEGALINK, right: &ml, right_tone: Tone::Live },
+                    })
+                    .collect();
                 ui::list(c, th, IN_X, IN_Y, IN_W, rows.len(), &rows, sel);
-                ui::fields(c, th, IN_Y + 2 * CELL_H, 8 * ui::CELL_W, &[(text::STATUS, &self.adb_status_text())]);
-                let tail: &[&str] = if on { &text::ADB_GUIDE_DONE } else { &text::ADB_NOTE };
-                for (i, line) in text::ADB_GUIDE.iter().chain(tail).enumerate() {
-                    f.draw(c, IN_X, IN_Y + (3 + i as i32) * CELL_H, line, th.dim);
+                let y = IN_Y + rows.len() as i32 * CELL_H;
+                let line = |c: &mut Canvas, i: i32, s: &str| f.draw(c, IN_X, y + (1 + i) * CELL_H, s, th.dim);
+                if dev.get(sel) == Some(&DevRow::Megalink) {
+                    ui::fields(c, th, y, 8 * ui::CELL_W, &[(text::STATUS, if self.megalink_on { text::ON } else { text::OFF })]);
+                    for (i, s) in text::MEGALINK_NOTE.iter().enumerate() {
+                        line(c, i as i32, s);
+                    }
+                } else {
+                    ui::fields(c, th, y, 8 * ui::CELL_W, &[(text::STATUS, &self.adb_status_text())]);
+                    let guide: Vec<&str> = if on { text::ADB_GUIDE_DONE.to_vec() } else { text::ADB_GUIDE.iter().copied().chain([text::ADB_NOTE]).collect() };
+                    for (i, s) in guide.iter().enumerate() {
+                        line(c, i as i32, s);
+                    }
                 }
             }
             Page::Updates => {
@@ -2326,6 +2395,7 @@ mod tests {
             dirs: Some(dirs),
             probe: Box::new(probe.clone()),
             adb,
+            megalink: None,
             updates: None,
             sound: None,
             wifi: None,
@@ -3674,13 +3744,67 @@ mod tests {
         assert!(screen_text(&t.app).contains("No approved computers"));
     }
 
+    #[derive(Clone, Default)]
+    struct FakeMegalink(Rc<RefCell<(bool, bool)>>);
+
+    impl crate::megalink::Megalink for FakeMegalink {
+        fn on(&self) -> std::io::Result<bool> {
+            Ok(self.0.borrow().0)
+        }
+        fn set(&self, on: bool) -> std::io::Result<()> {
+            if self.0.borrow().1 {
+                return Err(std::io::Error::other("sudo: a password is required"));
+            }
+            self.0.borrow_mut().0 = on;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn megalink_switches_on_and_off_from_the_developer_page() {
+        let (mut t, _) = with_adb("megalink", false);
+        let ml = FakeMegalink::default();
+        t.app.megalink = Some(Box::new(ml.clone()));
+        let t0 = t.t0;
+        t.app.stack = vec![Screen::Home, Screen::Settings { sel: 4 }];
+        t.app.key(Key::Enter, t0);
+        for _ in 0..2 {
+            t.app.key(Key::Down, t0);
+        }
+        let text = screen_text(&t.app);
+        assert!(text.contains(">megaLink") && text.contains("megalink tools"), "{text}");
+        t.app.key(Key::Enter, t0);
+        assert!(ml.0.borrow().0 && t.app.megalink_on, "on");
+        assert!(screen_text(&t.app).contains("Status  On"), "{}", screen_text(&t.app));
+        ml.0.borrow_mut().1 = true;
+        t.app.key(Key::Right, t0);
+        assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("megaLink")));
+        assert!(t.app.megalink_on, "still on after a failed change");
+        ml.0.borrow_mut().1 = false;
+        t.app.key(Key::Left, t0);
+        assert!(!ml.0.borrow().0 && !t.app.megalink_on, "off");
+        assert!(!t.app.adb_on(), "USB debugging untouched");
+    }
+
+    #[test]
+    fn megalink_alone_still_offers_the_developer_page() {
+        let mut t = setup_with("megalink-only", &["A"], None);
+        t.app.megalink = Some(Box::new(FakeMegalink::default()));
+        assert!(t.app.categories().iter().any(|c| c.1 == Page::Developer));
+        t.app.stack = vec![Screen::Home, Screen::Settings { sel: 4 }, Screen::Page { page: Page::Developer, sel: 0 }];
+        let text = screen_text(&t.app);
+        assert!(text.contains(">megaLink") && !text.contains("Approved computers"), "{text}");
+    }
+
     #[test]
     fn usb_debugging_screens_fit_the_panel() {
         let (mut t, fake) = with_adb("adblayout", true);
+        t.app.megalink = Some(Box::new(FakeMegalink::default()));
         fake.0.borrow_mut().computers = vec![adb::Computer { fingerprint: "0123456789abcdef".into(), label: "a-very-long-user-name@a-very-long-host-name.example".into() }];
         let screens = [
             Screen::Page { page: Page::Developer, sel: 0 },
             Screen::Page { page: Page::Developer, sel: 1 },
+            Screen::Page { page: Page::Developer, sel: 2 },
             Screen::Page { page: Page::Computers, sel: 0 },
             Screen::Page { page: Page::Revoke(0), sel: 0 },
         ];

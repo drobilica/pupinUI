@@ -199,6 +199,7 @@ pub fn run() -> io::Result<()> {
             dirs: dirs.clone(),
             probe: Box::new(RealProbe),
             adb: adb::Helper::find().map(|h| Box::new(h) as Box<dyn adb::Adb>),
+            megalink: crate::megalink::find().map(|h| Box::new(h) as Box<dyn crate::megalink::Megalink>),
             updates: crate::updates::find().map(|h| Box::new(h) as Box<dyn crate::updates::Updates>),
             sound: crate::sound::find().map(|t| Box::new(t) as Box<dyn crate::sound::Sound>),
             wifi: crate::wifi::find().map(|t| Box::new(t) as Box<dyn crate::wifi::Backend>),

@@ -34,6 +34,7 @@ pub fn run() -> Result<(), String> {
     let socket = std::env::var_os("PUPINUI_ADB_SOCKET").map_or_else(|| status::runtime_dir().join("adbd"), Into::into);
     let mut link = adb::Link::new(socket);
     let config = Config { settings, settings_path: Some(settings_path), sources, dirs: Some(dirs.clone()), probe: Box::new(probe), adb: Some(Box::new(helper)), updates: Some(Box::new(updates)),
+        megalink: Some(Box::new(crate::megalink::find().unwrap_or_else(|| adb::Helper::at(samples_dir().with_file_name("fake-megalink"))))),
         sound: Some(Box::new(sound)),
         wifi: Some(Box::new(wifi)),
         bluetooth: Some(Box::new(bluetooth)),

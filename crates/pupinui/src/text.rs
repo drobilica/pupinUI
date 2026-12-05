@@ -160,7 +160,9 @@ pub const ADB_CONNECTED: &str = "Connected";
 pub const ADB_NO_ANSWER: &str = "no answer from the helper";
 pub const ADB_GUIDE: [&str; 3] = ["1 Slide LEFT switch OTG → USB", "2 USB hub & peripherals turn OFF", "3 Cable → top-right USB-C port"];
 pub const ADB_GUIDE_DONE: [&str; 2] = ["Done? Turn off, slide the switch", "back: hub & peripherals return."];
-pub const ADB_NOTE: [&str; 2] = ["With the switch left, the Ethernet", "and USB ports are off."];
+pub const ADB_NOTE: &str = "With it left, Ethernet & USB are off.";
+pub const MEGALINK: &str = "megaLink";
+pub const MEGALINK_NOTE: [&str; 3] = ["Screen, keys and apps for the", "megalink tools on a computer,", "over USB debugging for now."];
 pub const PROMPT_TITLE: &str = "Allow USB debugging?";
 pub const ALLOW_ONCE: &str = "Allow once";
 pub const ALWAYS_ALLOW: &str = "Always allow this computer";
@@ -176,6 +178,10 @@ pub const NO_COMPUTERS_BODY: [&str; 2] = ["Choose Always allow when a", "compute
 
 pub fn adb_usb(state: &str) -> String {
     format!("USB {state}")
+}
+
+pub fn megalink_failed(e: &dyn std::fmt::Display) -> String {
+    format!("megaLink: {e}")
 }
 
 pub fn adb_failed(e: &dyn std::fmt::Display) -> String {

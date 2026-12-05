@@ -1,0 +1,9 @@
+#!/bin/sh
+# Stands in for pupinOS's /usr/lib/pupinos/megalink in the simulator.
+f="${PUPINUI_RUNTIME:-${XDG_RUNTIME_DIR:-/tmp}/pupinui}/fake-megalink-on"
+case "$1" in
+enable) mkdir -p "$(dirname "$f")" && touch "$f" ;;
+disable) rm -f "$f" ;;
+status) if [ -e "$f" ]; then echo on; else echo off; fi ;;
+*) echo "usage: fake-megalink enable|disable|status" >&2; exit 2 ;;
+esac

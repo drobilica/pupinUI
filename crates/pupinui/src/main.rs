@@ -12,6 +12,7 @@ mod control;
 mod device;
 mod home;
 mod jobs;
+mod megalink;
 mod probes;
 mod registry;
 mod selftest;
