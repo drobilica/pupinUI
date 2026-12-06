@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: drobilica/pupin-sdk
-          ref: v0.18.0
+          ref: v0.19.0
           path: sdk
       - run: cargo build --locked --no-default-features
       - run: cargo build --manifest-path sdk/Cargo.toml --locked -p megalink -p megalink-sim

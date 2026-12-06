@@ -15,6 +15,8 @@ mod engine_link;
 mod home;
 mod jobs;
 mod megalink;
+#[cfg(target_os = "linux")]
+mod pairing;
 mod power_link;
 mod probes;
 mod registry;

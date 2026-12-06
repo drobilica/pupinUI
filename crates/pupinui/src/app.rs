@@ -276,6 +276,7 @@ enum DevRow {
     Usb,
     Approved,
     Megalink,
+    WirelessLink,
 }
 
 pub struct Config {
@@ -936,12 +937,31 @@ impl App {
         }
         if self.megalink.is_some() {
             v.push(DevRow::Megalink);
+            #[cfg(target_os = "linux")]
+            if pupin_gfx::screen_privacy::available() {
+                v.push(DevRow::WirelessLink);
+            }
         }
         v
     }
 
     fn dev_row(&self, sel: usize) -> Option<DevRow> {
         self.dev_rows().get(sel).copied()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn provisioning_selected(&self) -> bool {
+        matches!(self.top(), Screen::Page { page: Page::Developer, sel } if self.dev_row(sel) == Some(DevRow::WirelessLink))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn wireless_ip(&self) -> Option<&str> {
+        self.wlan.as_ref().map(|state| state.ip.as_str()).filter(|ip| !ip.is_empty())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
     }
 
     fn megalink_refresh(&mut self) {
@@ -1933,7 +1953,7 @@ impl App {
             Screen::Page { page: Page::Ports, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::About, .. } => vec![BACK, soft(text::SELF_TEST, Key::Enter)],
             Screen::SelfTest => self.st_softkeys(),
-            Screen::Page { page: Page::Developer, sel } => vec![BACK, soft(if self.dev_row(sel) == Some(DevRow::Approved) { text::OPEN } else { text::CHANGE }, Key::Enter)],
+            Screen::Page { page: Page::Developer, sel } => vec![BACK, soft(if matches!(self.dev_row(sel), Some(DevRow::Approved | DevRow::WirelessLink)) { text::OPEN } else { text::CHANGE }, Key::Enter)],
             Screen::Page { page: Page::Updates, sel } => match self.upd_actions().get(sel).map(|a| a.2) {
                 Some(UpdAction::Check) => vec![BACK, soft(text::CHECK, Key::Enter)],
                 Some(UpdAction::Install) => vec![BACK, soft(text::INSTALL, Key::Enter)],
@@ -2219,6 +2239,7 @@ impl App {
                         DevRow::Usb => Row { label: text::USB_DEBUGGING, right: &usb, right_tone: Tone::Live },
                         DevRow::Approved => Row { label: text::APPROVED, right: &count, right_tone: Tone::Dim },
                         DevRow::Megalink => Row { label: text::MEGALINK, right: &ml, right_tone: Tone::Live },
+                        DevRow::WirelessLink => Row { label: "megaLink Wi-Fi", right: "", right_tone: Tone::Dim },
                     })
                     .collect();
                 ui::list(c, th, IN_X, IN_Y, IN_W, rows.len(), &rows, sel);
@@ -2229,10 +2250,13 @@ impl App {
                     for (i, s) in text::MEGALINK_NOTE.iter().enumerate() {
                         line(c, i as i32, s);
                     }
+                } else if dev.get(sel) == Some(&DevRow::WirelessLink) {
+                    line(c, 0, "Pair and manage devices here");
+                    line(c, 1, "using the built-in keyboard.");
                 } else {
                     ui::fields(c, th, y, 8 * ui::CELL_W, &[(text::STATUS, &self.adb_status_text())]);
                     let guide: Vec<&str> = if on { text::ADB_GUIDE_DONE.to_vec() } else { text::ADB_GUIDE.iter().copied().chain([text::ADB_NOTE]).collect() };
-                    for (i, s) in guide.iter().enumerate() {
+                    for (i, s) in guide.iter().take(ui::LIST_ROWS.saturating_sub(rows.len() + 1)).enumerate() {
                         line(c, i as i32, s);
                     }
                 }

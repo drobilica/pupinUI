@@ -242,12 +242,25 @@ pub fn run() -> io::Result<()> {
     let mut lit = app.light;
     let mut link = (!virtual_device).then(|| adb::Link::new(adb::Link::socket_path()));
     let mut control = Control::bind().map_err(|e| eprintln!("pupinui: control socket: {e}")).ok();
+    let mut pairing: Option<crate::pairing::Dialog> = None;
+    let mut pairing_dirty = false;
+    let mut pairing_canvas = Canvas::new();
+    let mut private_frame: Option<pupin_gfx::screen_privacy::Guard> = None;
     let mut text_seq = 0u64;
     let mut local_esc: Option<Instant> = None;
     let mut last_state: Option<State> = None;
     let result = loop {
         let now = Instant::now();
         app.tick(now);
+        if let Some(dialog) = pairing.as_mut() {
+            pairing_dirty |= dialog.tick(now);
+            if app.counting() || app.stopping() || app.light == Light::Off {
+                dialog.cancel_code();
+                private_frame = dialog.take_guard();
+                pairing = None;
+                app.invalidate();
+            }
+        }
         if app.restart {
             break Ok(());
         }
@@ -287,13 +300,26 @@ pub fn run() -> io::Result<()> {
                 app.sound_news(n, now);
             }
         }
-        if app.light != Light::Off && app.needs_draw() {
+        if let Some(dialog) = pairing.as_mut() {
+            if pairing_dirty && app.light != Light::Off {
+                dialog.draw(&mut pairing_canvas, app.theme(), app.wireless_ip());
+                if let Err(e) = fb.present(&pairing_canvas) {
+                    break Err(e);
+                }
+                dialog.presented();
+                pairing_dirty = false;
+            }
+        } else if app.light != Light::Off && (app.needs_draw() || private_frame.is_some()) {
             app.draw(&mut canvas);
             if let Err(e) = fb.present(&canvas) {
                 break Err(e);
             }
+            if let Some(guard) = private_frame.take() {
+                let _ = guard.reveal();
+            }
             text_seq += 1;
             if !marked_ready {
+                let _ = pupin_gfx::screen_privacy::clear_after_present();
                 marked_ready = std::fs::write(&ready, b"").is_ok();
             }
         }
@@ -302,7 +328,7 @@ pub fn run() -> io::Result<()> {
             app.shot_saved(r, now);
             continue;
         }
-        if let Some(b) = &bridge {
+        if pairing.is_none() && let Some(b) = &bridge {
             b.publish(&canvas, || app.text_dump(&canvas));
         }
         if let Some(id) = app.launch.take() {
@@ -351,7 +377,7 @@ pub fn run() -> io::Result<()> {
                 last_state = Some(st);
             }
         }
-        let next = [app.next_deadline(now), kb.repeat_at(), power.retry_at(), display.retry_at(), wifi.retry_at(), bt.retry_at(), sound.retry_at(), link.as_ref().and_then(adb::Link::retry_at)].into_iter().flatten().min();
+        let next = [pairing.as_ref().and_then(crate::pairing::Dialog::deadline), app.next_deadline(now), kb.repeat_at(), power.retry_at(), display.retry_at(), wifi.retry_at(), bt.retry_at(), sound.retry_at(), link.as_ref().and_then(adb::Link::retry_at)].into_iter().flatten().min();
         timer.arm(next, now);
         let mut fds = vec![
             pfd(Some(kb.as_raw_fd())),
@@ -378,7 +404,11 @@ pub fn run() -> io::Result<()> {
             && let Some(c) = control.as_mut()
         {
             for (i, env) in c.requests() {
-                let (body, changed) = home_request(&env, &mut app, &canvas, text_seq, now);
+                let (body, changed) = if pairing.is_some() && !matches!(env.body, Some(Body::StatePull(_) | Body::AppsPull(_))) {
+                    (failure(FailureCode::Busy, "local pairing settings are open"), false)
+                } else {
+                    home_request(&env, &mut app, &canvas, text_seq, now)
+                };
                 c.reply(i, &Envelope::new(env.id, body));
                 if changed {
                     c.broadcast(&state_event(&app, None));
@@ -408,6 +438,30 @@ pub fn run() -> io::Result<()> {
                         && let Some(c) = control.as_mut()
                     {
                         c.broadcast(&state_event(&app, None));
+                    }
+                    continue;
+                }
+                if let Some(dialog) = pairing.as_mut() {
+                    if p.source == Source::Builtin {
+                        app.wake(now);
+                        if dialog.key(p.key, now) {
+                            pairing_dirty = true;
+                        } else {
+                            fb.invalidate();
+                            private_frame = dialog.take_guard();
+                            pairing = None;
+                            app.invalidate();
+                        }
+                    }
+                    continue;
+                }
+                if p.source == Source::Builtin && !p.repeat && app.light == Light::On
+                    && matches!(p.key, Key::Enter | Key::Char('6')) && app.provisioning_selected()
+                {
+                    app.wake(now);
+                    match crate::pairing::Dialog::open() {
+                        Ok(dialog) => { pairing = Some(dialog); pairing_dirty = true; }
+                        Err(e) => app.toast(e.to_string(), true, now),
                     }
                     continue;
                 }
@@ -473,7 +527,7 @@ pub fn run() -> io::Result<()> {
             drain(wake_fd);
             if let Some(b) = bridge.as_mut() {
                 for k in b.keys() {
-                    app.key(k, now);
+                    if pairing.is_none() { app.key(k, now); }
                 }
             }
         }
@@ -481,7 +535,13 @@ pub fn run() -> io::Result<()> {
     app.save_settings();
     drop(bridge);
     canvas.px.fill(0);
-    let _ = fb.present(&canvas);
+    if let Some(mut dialog) = pairing.take() {
+        dialog.cancel_code();
+        private_frame = dialog.take_guard().or(private_frame);
+    }
+    if fb.present(&canvas).is_ok() && let Some(guard) = private_frame {
+        let _ = guard.reveal();
+    }
     display.forget();
     display.show(pupin_engine::api::display::Light::On, Instant::now());
     result
