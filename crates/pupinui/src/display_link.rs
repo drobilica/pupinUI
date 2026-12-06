@@ -1,7 +1,7 @@
 //! pupinUI as a client of the display engine: brightness, the screen-off time, the system
 //! theme, and the light it asks for as the device goes idle.
 
-use crate::engine_link::{EngineLink, LinkNews};
+use pupin_engine::{EngineLink, LinkNews};
 use prost::Message;
 use pupin_engine::api::display::{self as api, Get, Light, Op, SetBrightness, SetLight, SetScreenOff, SetTheme, State};
 use std::os::fd::RawFd;
@@ -75,7 +75,7 @@ impl DisplayLink {
     fn open_at(socket: PathBuf, now: Instant) -> (DisplayLink, Vec<DisplayNews>) {
         let (link, news) = EngineLink::open(api::NAME, socket, api::call(Op::Get(Get {})), now);
         let mut display = DisplayLink { link, light: None };
-        let news = display.read(news);
+        let news = display.read(news, false);
         (display, news)
     }
 
@@ -89,7 +89,7 @@ impl DisplayLink {
 
     pub fn poll(&mut self, now: Instant) -> Vec<DisplayNews> {
         let news = self.link.poll(now);
-        self.read(news)
+        self.read(news, false)
     }
 
     /// Asks for `light` unless the engine has it already or is unreachable.
@@ -116,20 +116,11 @@ impl DisplayLink {
     /// A light that differs in the reply to another call was set by someone else meanwhile.
     pub fn call(&mut self, op: Op, now: Instant) -> Vec<DisplayNews> {
         let sets_light = matches!(op, Op::SetLight(_));
-        let (news, reply) = self.link.call(api::call(op), true, now);
-        let mut news = self.read(news);
-        news.push(match reply.and_then(|r| State::decode(r.as_slice()).map_err(|e| e.to_string())) {
-            Ok(state) => {
-                let moved = !sets_light && self.light.is_some_and(|l| l != state.light());
-                self.light = Some(state.light());
-                if moved { DisplayNews::Changed(state) } else { DisplayNews::Settled(state) }
-            }
-            Err(why) => DisplayNews::Failed(why),
-        });
-        news
+        let news = self.link.call(api::call(op), true, now);
+        self.read(news, sets_light)
     }
 
-    fn read(&mut self, news: Vec<LinkNews>) -> Vec<DisplayNews> {
+    fn read(&mut self, news: Vec<LinkNews>, sets_light: bool) -> Vec<DisplayNews> {
         news.into_iter()
             .filter_map(|n| match n {
                 LinkNews::Connected(reply) => {
@@ -140,7 +131,16 @@ impl DisplayLink {
                     self.light = Some(s.light());
                     DisplayNews::Changed(s)
                 }),
-                LinkNews::WithReply(_) => None,
+                LinkNews::Reply(reply) => Some(match State::decode(reply.as_slice()) {
+                    Ok(state) => {
+                        let moved = !sets_light && self.light.is_some_and(|l| l != state.light());
+                        self.light = Some(state.light());
+                        if moved { DisplayNews::Changed(state) } else { DisplayNews::Settled(state) }
+                    }
+                    Err(why) => DisplayNews::Failed(why.to_string()),
+                }),
+                LinkNews::Failed(why) => Some(DisplayNews::Failed(why)),
+                LinkNews::BeforeReply(_) | LinkNews::Reconnecting => None,
                 LinkNews::Unreachable => {
                     self.light = None;
                     Some(DisplayNews::Unreachable)

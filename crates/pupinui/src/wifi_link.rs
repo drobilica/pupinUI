@@ -1,7 +1,7 @@
 //! pupinUI as a client of the Wi-Fi engine: networks in range, connecting, forgetting, the
 //! radio and its idle-off time.
 
-use crate::engine_link::{EngineLink, LinkNews};
+use pupin_engine::{EngineLink, LinkNews};
 use prost::Message;
 use pupin_engine::api::wifi::{self as api, Done, Event, Get, Happened, Op, State};
 use std::os::fd::RawFd;
@@ -40,13 +40,7 @@ impl WifiLink {
 
     pub fn call(&mut self, op: Op, now: Instant) -> Vec<WifiNews> {
         let control = api::needs_control(&api::call(op.clone()));
-        let (news, reply) = self.0.call(api::call(op), control, now);
-        let mut news = from_link(news);
-        news.push(match reply.and_then(|r| State::decode(r.as_slice()).map_err(|e| e.to_string())) {
-            Ok(state) => WifiNews::State(state),
-            Err(why) => WifiNews::Failed(why),
-        });
-        news
+        from_link(self.0.call(api::call(op), control, now))
     }
 }
 
@@ -58,10 +52,16 @@ fn from_link(news: Vec<LinkNews>) -> Vec<WifiNews> {
                 Happened::State(s) => Some(WifiNews::State(s)),
                 Happened::Done(d) => Some(WifiNews::Done(d)),
             },
-            LinkNews::WithReply(data) => match Event::decode(data.as_slice()).ok()?.happened? {
+            LinkNews::BeforeReply(data) => match Event::decode(data.as_slice()).ok()?.happened? {
                 Happened::Done(d) => Some(WifiNews::Done(d)),
                 Happened::State(_) => None,
             },
+            LinkNews::Reply(data) => Some(match State::decode(data.as_slice()) {
+                Ok(state) => WifiNews::State(state),
+                Err(why) => WifiNews::Failed(why.to_string()),
+            }),
+            LinkNews::Failed(why) => Some(WifiNews::Failed(why)),
+            LinkNews::Reconnecting => None,
             LinkNews::Unreachable => Some(WifiNews::Unreachable),
         })
         .collect()

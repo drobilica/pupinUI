@@ -1,7 +1,7 @@
 //! pupinUI as a client of the power engine: the battery, its alarms, power off and reboot.
 
 use crate::app::Power;
-use crate::engine_link::{EngineLink, LinkNews};
+use pupin_engine::{EngineLink, LinkNews};
 use prost::Message;
 use pupin_engine::api::power::{self as api, Event, Get, Happened, Op, PowerOff, Reboot, State};
 use std::os::fd::RawFd;
@@ -49,13 +49,7 @@ impl PowerLink {
             Power::Off => Op::PowerOff(PowerOff {}),
             Power::Reboot => Op::Reboot(Reboot {}),
         };
-        let (news, reply) = self.0.call(api::call(op), true, now);
-        let mut news = from_link(news);
-        news.push(match reply.and_then(|r| State::decode(r.as_slice()).map_err(|e| e.to_string())) {
-            Ok(state) => PowerNews::State(state),
-            Err(why) => PowerNews::ShutdownFailed(why),
-        });
-        news
+        from_link(self.0.call(api::call(op), true, now))
     }
 }
 
@@ -67,10 +61,16 @@ fn from_link(news: Vec<LinkNews>) -> Vec<PowerNews> {
                 Happened::State(s) => Some(PowerNews::State(s)),
                 Happened::ShutdownFailed(why) => Some(PowerNews::ShutdownFailed(why)),
             },
-            LinkNews::WithReply(data) => match Event::decode(data.as_slice()).ok()?.happened? {
+            LinkNews::BeforeReply(data) => match Event::decode(data.as_slice()).ok()?.happened? {
                 Happened::ShutdownFailed(why) => Some(PowerNews::ShutdownFailed(why)),
                 Happened::State(_) => None,
             },
+            LinkNews::Reply(data) => Some(match State::decode(data.as_slice()) {
+                Ok(state) => PowerNews::State(state),
+                Err(why) => PowerNews::ShutdownFailed(why.to_string()),
+            }),
+            LinkNews::Failed(why) => Some(PowerNews::ShutdownFailed(why)),
+            LinkNews::Reconnecting => None,
             LinkNews::Unreachable => Some(PowerNews::Unreachable),
         })
         .collect()

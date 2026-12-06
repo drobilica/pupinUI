@@ -1,7 +1,7 @@
 //! pupinUI as a client of the Bluetooth engine: devices, pairing with its code prompts,
 //! connecting, forgetting and the radio.
 
-use crate::engine_link::{EngineLink, LinkNews};
+use pupin_engine::{EngineLink, LinkNews};
 use prost::Message;
 use pupin_engine::api::bluetooth::{self as api, Done, Event, Get, Happened, Op, State};
 use std::os::fd::RawFd;
@@ -41,13 +41,7 @@ impl BtLink {
     pub fn call(&mut self, op: Op, now: Instant) -> Vec<BtNews> {
         let call = api::call(op);
         let control = api::needs_control(&call);
-        let (news, reply) = self.0.call(call, control, now);
-        let mut news = from_link(news);
-        news.push(match reply.and_then(|r| State::decode(r.as_slice()).map_err(|e| e.to_string())) {
-            Ok(state) => BtNews::State(state),
-            Err(why) => BtNews::Failed(why),
-        });
-        news
+        from_link(self.0.call(call, control, now))
     }
 }
 
@@ -60,11 +54,17 @@ fn from_link(news: Vec<LinkNews>) -> Vec<BtNews> {
                 Happened::Done(d) => Some(BtNews::Done(d)),
                 Happened::Tracker(_) | Happened::Signal(_) => None,
             },
-            LinkNews::WithReply(data) => match Event::decode(data.as_slice()).ok()?.happened? {
+            LinkNews::BeforeReply(data) => match Event::decode(data.as_slice()).ok()?.happened? {
                 Happened::Done(d) => Some(BtNews::Done(d)),
                 Happened::Tracker(_) | Happened::Signal(_) => None,
                 Happened::State(_) => None,
             },
+            LinkNews::Reply(data) => Some(match State::decode(data.as_slice()) {
+                Ok(state) => BtNews::State(state),
+                Err(why) => BtNews::Failed(why.to_string()),
+            }),
+            LinkNews::Failed(why) => Some(BtNews::Failed(why)),
+            LinkNews::Reconnecting => None,
             LinkNews::Unreachable => Some(BtNews::Unreachable),
         })
         .collect()
