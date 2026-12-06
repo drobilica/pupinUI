@@ -58,9 +58,11 @@ fn from_link(news: Vec<LinkNews>) -> Vec<BtNews> {
             LinkNews::Event(data) => match Event::decode(data.as_slice()).ok()?.happened? {
                 Happened::State(s) => Some(BtNews::State(s)),
                 Happened::Done(d) => Some(BtNews::Done(d)),
+                Happened::Tracker(_) | Happened::Signal(_) => None,
             },
             LinkNews::WithReply(data) => match Event::decode(data.as_slice()).ok()?.happened? {
                 Happened::Done(d) => Some(BtNews::Done(d)),
+                Happened::Tracker(_) | Happened::Signal(_) => None,
                 Happened::State(_) => None,
             },
             LinkNews::Unreachable => Some(BtNews::Unreachable),
@@ -137,7 +139,7 @@ impl FakeBt {
     }
 
     fn done(&self, job: api::Job, address: &str, error: &str) -> Vec<BtNews> {
-        vec![BtNews::State(self.state()), BtNews::Done(Done { job: job as i32, address: address.into(), error: error.into() })]
+        vec![BtNews::State(self.state()), BtNews::Done(Done { job: job as i32, address: address.into(), error: error.into(), ..Done::default() })]
     }
 
     /// The pairing ends as the other device would end it.
@@ -162,6 +164,7 @@ impl FakeBt {
                 self.done(Job::Scanning, "", "")
             }
             Op::StopScan(_) => vec![BtNews::State(self.state())],
+            Op::Watch(_) => self.done(Job::Watching, "", ""),
             Op::SetRadio(r) => {
                 self.radio = r.on;
                 self.devices.iter_mut().for_each(|d| d.connected &= r.on);

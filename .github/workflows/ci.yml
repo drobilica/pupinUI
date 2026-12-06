@@ -18,6 +18,20 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  simulator:
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: drobilica/pupin-sdk
+          ref: v0.18.0
+          path: sdk
+      - run: cargo build --locked --no-default-features
+      - run: cargo build --manifest-path sdk/Cargo.toml --locked -p megalink -p megalink-sim
+      - run: cargo build --manifest-path sdk/Cargo.toml --locked -p pupin-gfx --example hello --no-default-features
+      - run: tests/megalink-sim.sh "$PWD/target/debug/pupinui" "$PWD/sdk/target/debug"
+
   deb:
     needs: test
     runs-on: ubuntu-26.04-arm

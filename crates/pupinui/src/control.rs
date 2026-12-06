@@ -22,6 +22,7 @@ struct Conn {
 
 pub struct Control {
     listener: UnixListener,
+    local_uid: Option<u32>,
     conns: Vec<Conn>,
 }
 
@@ -48,9 +49,13 @@ fn allowed(uid: u32) -> bool {
 
 impl Control {
     pub fn bind() -> io::Result<Control> {
-        let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(NAME)?)?;
+        let (address, local_uid) = match pupin_gfx::virtual_device::dir() {
+            Some(dir) => (SocketAddr::from_pathname(dir.join("control.sock"))?, Some(unsafe { libc::getuid() })),
+            None => (SocketAddr::from_abstract_name(NAME)?, None),
+        };
+        let listener = UnixListener::bind_addr(&address)?;
         listener.set_nonblocking(true)?;
-        Ok(Control { listener, conns: Vec::new() })
+        Ok(Control { listener, local_uid, conns: Vec::new() })
     }
 
     pub fn fds(&self) -> Vec<RawFd> {
@@ -63,7 +68,7 @@ impl Control {
         self.conns.retain(|c| !c.dead && !c.eof);
         while let Ok((stream, _)) = self.listener.accept() {
             let ok = self.conns.len() < MAX_CLIENTS
-                && peer_uid(&stream).is_some_and(allowed)
+                && peer_uid(&stream).is_some_and(|uid| self.local_uid.map_or_else(|| allowed(uid), |owner| uid == owner))
                 && stream.set_nonblocking(true).is_ok();
             if ok {
                 self.conns.push(Conn { stream, reader: Reader::new(), dead: false, eof: false });

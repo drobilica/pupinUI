@@ -156,6 +156,7 @@ fn open_keyboard() -> io::Result<Keyboard> {
 }
 
 pub fn run() -> io::Result<()> {
+    let virtual_device = pupin_gfx::virtual_device::dir().is_some();
     let ready = status::runtime_dir().join("ready");
     let _ = std::fs::remove_file(&ready);
     let mut marked_ready = false;
@@ -176,7 +177,7 @@ pub fn run() -> io::Result<()> {
             None
         }
     };
-    let bridge_on = settings.bridge || std::env::var("PUPINUI_BRIDGE").is_ok_and(|v| v == "1");
+    let bridge_on = !virtual_device && (settings.bridge || std::env::var("PUPINUI_BRIDGE").is_ok_and(|v| v == "1"));
     // SAFETY: an eventfd that lives as long as the process: bridge and worker threads may still signal it.
     let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
     let wake: crate::jobs::Wake = std::sync::Arc::new(move || {
@@ -194,11 +195,11 @@ pub fn run() -> io::Result<()> {
             sources: registry::sources(),
             dirs: dirs.clone(),
             probe: Box::new(RealProbe),
-            adb: adb::Helper::find().map(|h| Box::new(h) as Box<dyn adb::Adb>),
-            megalink: crate::megalink::find().map(|h| Box::new(h) as Box<dyn crate::megalink::Megalink>),
-            updates: crate::updates::find().map(|h| Box::new(h) as Box<dyn crate::updates::Updates>),
-            leds: Some("/sys/class/leds".into()),
-            selftest: Some(Box::new(crate::selftest::find())),
+            adb: (!virtual_device).then(|| adb::Helper::find().map(|h| Box::new(h) as Box<dyn adb::Adb>)).flatten(),
+            megalink: (!virtual_device).then(|| crate::megalink::find().map(|h| Box::new(h) as Box<dyn crate::megalink::Megalink>)).flatten(),
+            updates: (!virtual_device).then(|| crate::updates::find().map(|h| Box::new(h) as Box<dyn crate::updates::Updates>)).flatten(),
+            leds: (!virtual_device).then(|| "/sys/class/leds".into()),
+            selftest: (!virtual_device).then(|| Box::new(crate::selftest::find()) as _),
             selftest_file: crate::selftest::results_path(),
             key_positions: true,
             wake: wake.clone(),
@@ -206,7 +207,7 @@ pub fn run() -> io::Result<()> {
         now,
     );
     let timer = Timer::new()?;
-    let uevents = uevent_socket().map_err(|e| eprintln!("pupinui: uevents: {e}")).ok();
+    let uevents = (!virtual_device).then(|| uevent_socket().map_err(|e| eprintln!("pupinui: uevents: {e}")).ok()).flatten();
     let mut bridge = None;
     if bridge_on && wake_fd >= 0 {
         match pupin_gfx::bridge::token(&cfg).and_then(|t| pupin_gfx::bridge::Server::start(("127.0.0.1", crate::BRIDGE_PORT), crate::BRIDGE_MAGIC, t, move || wake())) {
@@ -239,7 +240,7 @@ pub fn run() -> io::Result<()> {
     }
     let mut canvas = Canvas::new();
     let mut lit = app.light;
-    let mut link = adb::Link::new(adb::Link::socket_path());
+    let mut link = (!virtual_device).then(|| adb::Link::new(adb::Link::socket_path()));
     let mut control = Control::bind().map_err(|e| eprintln!("pupinui: control socket: {e}")).ok();
     let mut text_seq = 0u64;
     let mut local_esc: Option<Instant> = None;
@@ -250,9 +251,11 @@ pub fn run() -> io::Result<()> {
         if app.restart {
             break Ok(());
         }
-        link.want(app.adb_on(), now);
-        for r in app.adb_replies.drain(..) {
-            link.send(r);
+        if let Some(link) = link.as_mut() {
+            link.want(app.adb_on(), now);
+            for r in app.adb_replies.drain(..) {
+                link.send(r);
+            }
         }
         if app.light != lit {
             if app.light == Light::Off {
@@ -348,7 +351,7 @@ pub fn run() -> io::Result<()> {
                 last_state = Some(st);
             }
         }
-        let next = [app.next_deadline(now), kb.repeat_at(), power.retry_at(), display.retry_at(), wifi.retry_at(), bt.retry_at(), sound.retry_at(), link.retry_at()].into_iter().flatten().min();
+        let next = [app.next_deadline(now), kb.repeat_at(), power.retry_at(), display.retry_at(), wifi.retry_at(), bt.retry_at(), sound.retry_at(), link.as_ref().and_then(adb::Link::retry_at)].into_iter().flatten().min();
         timer.arm(next, now);
         let mut fds = vec![
             pfd(Some(kb.as_raw_fd())),
@@ -357,8 +360,8 @@ pub fn run() -> io::Result<()> {
             pfd(watcher.as_ref().map(|w| w.as_raw_fd())),
             pfd(uevents.as_ref().map(|u| u.as_raw_fd())),
             pfd((wake_fd >= 0).then_some(wake_fd)),
-            pfd(link.fds()[0]),
-            pfd(link.fds()[1]),
+            pfd(link.as_ref().and_then(|l| l.fds()[0])),
+            pfd(link.as_ref().and_then(|l| l.fds()[1])),
             pfd(app.term_fd()),
             pfd(power.fd()),
             pfd(display.fd()),
@@ -459,7 +462,9 @@ pub fn run() -> io::Result<()> {
                 app.sound_news(n, now);
             }
         }
-        if ready(6) || ready(7) || link.retry_at().is_some_and(|t| t <= now) {
+        if let Some(link) = link.as_mut()
+            && (ready(6) || ready(7) || link.retry_at().is_some_and(|t| t <= now))
+        {
             for ev in link.poll(now) {
                 app.adb_event(ev, now);
             }
@@ -511,6 +516,9 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
         None => (None, None),
     };
     let mut command = registry::command(entry, dirs);
+    if pupin_gfx::virtual_device::dir().is_some() {
+        command.env("PUPIN_THEME", app.theme().name);
+    }
     if let Some(fd) = &theirs {
         registry::hand_text_fd(&mut command, fd.as_raw_fd());
     }
