@@ -2,7 +2,8 @@
 set -e
 cur=/usr/bin/pupinui
 if [ "$1" = upgrade ] && [ -x $cur ] &&
-    [ "$(stat -c %d.%i.%s.%Y $cur)" = "$(cat /var/lib/pupinui/good 2>/dev/null)" ]; then
+    id=$(stat -Lc %d.%i.%s.%Y "$cur") &&
+    [ "$id" = "$(cat /var/lib/pupinui/good 2>/dev/null)" ]; then
     install -d /usr/lib/pupinui
     cp -p $cur /usr/lib/pupinui/pupinui.previous.new
     mv -f /usr/lib/pupinui/pupinui.previous.new /usr/lib/pupinui/pupinui.previous

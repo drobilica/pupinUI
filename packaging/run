@@ -3,21 +3,29 @@ cur=/usr/bin/pupinui
 prev=/usr/lib/pupinui/pupinui.previous
 good=/var/lib/pupinui/good
 ready=${PUPINUI_RUNTIME:-/run/pupinui}/ready
-ident() { stat -c %d.%i.%s.%Y "$1" 2>/dev/null; }
+ident() { stat -Lc %d.%i.%s.%Y "$1" 2>/dev/null; }
 uptime() { cut -d. -f1 /proc/uptime; }
 mark_good() {
     sleep 60
-    kill -0 "$1" 2>/dev/null && [ -e "$ready" ] || return
-    id=$(ident "$cur")
+    [ -e "$ready" ] || return
+    id=$(ident "/proc/$1/exe") || return
     [ "$(cat "$good" 2>/dev/null)" = "$id" ] || { echo "$id" > "$good.new" && mv -f "$good.new" "$good"; }
 }
 bin=$cur
 fails=0
+failed_id=
 gave_up=
 while :; do
     if [ "$bin" = "$prev" ] && [ "$(ident "$cur")" != "$gave_up" ]; then
         bin=$cur
         fails=0
+    fi
+    if [ "$bin" = "$cur" ]; then
+        id=$(ident "$cur")
+        if [ "$id" != "$failed_id" ]; then
+            failed_id=$id
+            fails=0
+        fi
     fi
     start=$(uptime)
     "$bin" device &
@@ -31,7 +39,7 @@ while :; do
     if [ "$fails" -ge 3 ]; then
         if [ "$bin" = "$cur" ] && [ -x "$prev" ]; then
             echo "pupinui: failed 3 times in a row, starting the previous version" >&2
-            gave_up=$(ident "$cur")
+            gave_up=$failed_id
             bin=$prev
             fails=0
         else
