@@ -47,6 +47,8 @@ fn serve(path: &PathBuf) -> JoinHandle<()> {
     let listener = UnixListener::bind(path).unwrap();
     std::thread::spawn(move || {
         let mut host = Host::new();
+        host.set_device_uid(u32::MAX);
+        host.set_control_idle(Duration::ZERO);
         host.exit_when_idle(Duration::from_millis(50));
         host.serve(listener, Box::new(FakeDisplay::default())).unwrap();
         host.run().unwrap();
