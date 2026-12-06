@@ -6,7 +6,7 @@ glance.
 
 Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 
-> **Status:** 0.4.1: Home, Settings (Display, Battery, Power, Ports, Reset, Wi-Fi,
+> **Status:** 0.5.0: Home, Settings (Display, Battery, Power, Ports, Reset, Wi-Fi,
 > Bluetooth, Sound, Updates, Developer, About with a self-test), Terminal, lock, Wi-Fi
 > idle-off. Open: "Erase everything", the Cap check. The full hardware check waits for the
 > clean reflash ([pupinOS plan](https://github.com/drobilica/pupinOS/blob/main/docs/plan.md#roadmap)).
