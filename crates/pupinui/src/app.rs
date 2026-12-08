@@ -695,10 +695,24 @@ impl App {
         self.blue.as_ref()?.prompt.as_ref()
     }
 
+    fn bluetooth_prompt_visible(&self) -> bool {
+        !self.in_app && self.prompt().is_none() && self.blue_present().is_some()
+            && matches!(self.top(), Screen::Page { page: Page::Bluetooth, .. }) && self.blue_prompt().is_some()
+    }
+
     /// News from the Bluetooth engine: its state, and jobs finishing, asked for here or elsewhere.
     pub fn bt_news(&mut self, news: BtNews, now: Instant) {
         match news {
-            BtNews::State(s) => self.blue_state(s),
+            BtNews::State(s) => {
+                let new_prompt = s.prompt.is_some() && s.prompt.as_ref() != self.blue_prompt();
+                self.blue_state(s);
+                if new_prompt && matches!(self.top(), Screen::Page { page: Page::Bluetooth, .. }) {
+                    self.help = false;
+                    if self.bluetooth_prompt_visible() {
+                        self.wake(now);
+                    }
+                }
+            }
             BtNews::Done(d) if !d.error.is_empty() => self.toast(text::bt_failed(&d.error), true, now),
             BtNews::Done(d) => match d.job() {
                 BtJob::Pairing | BtJob::Connecting => self.toast(text::wifi_connected(&self.blue_name(&d.address)), false, now),
@@ -1452,7 +1466,7 @@ impl App {
         }
         match self.light {
             Light::On => {
-                if !self.mirror && self.display.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest {
+                if !self.mirror && self.display.screen_off > 0 && !self.counting() && !self.bluetooth_prompt_visible() && self.top() != Screen::SelfTest {
                     d.push(self.last_activity + Duration::from_secs(u64::from(self.display.screen_off)));
                 }
                 d.push(self.minute_at);
@@ -1491,7 +1505,7 @@ impl App {
             self.power_failed(&text::POWER_NO_ANSWER, now);
         }
         match self.light {
-            Light::On if !self.mirror && self.display.screen_off > 0 && !self.counting() && self.top() != Screen::SelfTest && now >= self.last_activity + Duration::from_secs(u64::from(self.display.screen_off)) => {
+            Light::On if !self.mirror && self.display.screen_off > 0 && !self.counting() && !self.bluetooth_prompt_visible() && self.top() != Screen::SelfTest && now >= self.last_activity + Duration::from_secs(u64::from(self.display.screen_off)) => {
                 self.set_light(Light::Dim, now);
                 self.save_settings();
             }
@@ -1586,6 +1600,12 @@ impl App {
     /// A held key repeating: acts like the key but does not keep the screen awake, and does
     /// nothing while it is dim or off.
     pub fn key_repeat(&mut self, k: Key, now: Instant) {
+        if self.bluetooth_prompt_visible()
+            && !matches!(k, Key::BrightnessUp | Key::BrightnessDown | Key::VolumeUp | Key::VolumeDown)
+            && !(self.bt_typing() && matches!(k, Key::Char(_) | Key::Back))
+        {
+            return;
+        }
         if self.light == Light::On && !matches!(self.top(), Screen::Locked | Screen::SelfTest) {
             self.handle(k, now);
         }
@@ -1639,6 +1659,9 @@ impl App {
         }
         if self.top() == Screen::Terminal {
             return self.term_key(k, now);
+        }
+        if self.bluetooth_prompt_visible() && k == Key::Help {
+            return;
         }
         if self.help {
             self.help = false;
@@ -1799,6 +1822,10 @@ impl App {
     fn page_key(&mut self, page: Page, sel: usize, k: Key, now: Instant) {
         if page == Page::About && matches!(k, Key::Enter | Key::Right) {
             return self.st_open();
+        }
+        if page == Page::Bluetooth && self.blue_prompt().is_some_and(|p| p.kind() == PromptKind::Show) {
+            if k == Key::Esc { self.pop(); }
+            return;
         }
         if page == Page::Bluetooth && self.blue_prompt().is_some_and(|p| p.kind() == PromptKind::Confirm) {
             match k {
@@ -1998,6 +2025,7 @@ impl App {
             },
             Screen::Page { page: Page::WifiPassword, .. } => vec![],
             Screen::Page { page: Page::Bluetooth, .. } if self.bt_typing() => vec![],
+            Screen::Page { page: Page::Bluetooth, .. } if self.blue_prompt().is_some_and(|p| p.kind() == PromptKind::Show) => vec![BACK],
             Screen::Page { page: Page::Bluetooth, .. } if self.blue_prompt().is_some_and(|p| p.kind() == PromptKind::Confirm) => vec![soft(text::NO, Key::Esc), soft(text::YES, Key::Enter)],
             Screen::Page { page: Page::Bluetooth, sel } => match (sel, self.blue_present()) {
                 (_, None) => vec![BACK],
@@ -2573,21 +2601,22 @@ impl App {
             let reading = self.blue.as_ref().is_none_or(|s| s.job() != BtJob::None);
             return self.draw_loading(c, th, text::NO_BLUETOOTH, (!reading).then_some(text::NO_ADAPTER));
         };
-        if let Some(p) = s.prompt.as_ref().filter(|_| self.bt_typing()) {
-            let f = &fonts().s;
-            f.draw(c, IN_X, IN_Y, &ui::fit_chars(&text::bt_code_for(&self.blue_name(&p.address)), 38), th.text);
-            let shown: String = self.bt_code.chars().chain(['_']).collect();
-            let b = ui::select_box(c, th, IN_X, IN_Y + 2 * CELL_H, IN_W, CELL_H, true, false);
-            f.draw(c, IN_X + 4, IN_Y + 2 * CELL_H, &shown, b.fg);
-            f.draw(c, IN_X, IN_Y + 4 * CELL_H, text::BT_CODE_HINT, th.dim);
+        if let Some(p) = &s.prompt {
+            let peer = if p.name.is_empty() { self.blue_name(&p.address) } else { p.name.clone() };
+            match p.kind() {
+                PromptKind::Show => ui::dialog(c, th, text::BT_PAIRING, &[&peer, &text::type_passkey(&p.code), text::BT_OTHER_DEVICE], &[], false),
+                PromptKind::Confirm => ui::dialog(c, th, text::BT_PAIRING, &[&peer, &text::bt_confirm(&p.code), text::BT_MATCH], &[], false),
+                PromptKind::EnterPin | PromptKind::EnterPasskey => {
+                    let shown: String = self.bt_code.chars().chain(['_']).collect();
+                    ui::dialog(c, th, text::BT_PAIRING, &[&text::bt_code_for(&peer), &shown, text::BT_CODE_HINT], &[], false);
+                }
+            }
             return;
         }
         let connected = s.devices.iter().filter(|d| d.connected).count();
         let paired = s.devices.iter().filter(|d| d.paired).count();
-        let (line, col) = match (s.prompt.as_ref(), self.blue_doing()) {
-            (Some(p), _) if p.kind() == PromptKind::Show => (text::type_passkey(&p.code), th.accent),
-            (Some(p), _) if p.kind() == PromptKind::Confirm => (text::bt_confirm(&p.code), th.accent),
-            (_, Some(d)) => (d, th.live),
+        let (line, col) = match self.blue_doing() {
+            Some(d) => (d, th.live),
             _ if !s.radio => (text::BT_IS_OFF.into(), th.dim),
             _ => (text::bt_status(paired, connected), if connected > 0 { th.live } else { th.dim }),
         };
@@ -2601,6 +2630,7 @@ impl App {
             })
             .collect();
         self.draw_switch_list(c, th, sel, text::BLUETOOTH, s.radio, (&line, col), &rows, text::NO_DEVICES);
+
     }
 
     fn draw_prompt(&self, c: &mut Canvas, th: &Theme, p: &adb::Prompt) {
@@ -3946,6 +3976,39 @@ mod tests {
         settle(&mut t, now);
         assert!(screen_text(&t.app).contains("Connected to Kitchen Speaker"));
         assert_eq!(fake.borrow().calls[3..], ["answer true ".to_string(), format!("pair {}", FakeBt::SPEAKER), "answer true ".to_string()][1..]);
+    }
+
+    #[test]
+    fn bluetooth_prompt_wakes_and_holds_the_screen() {
+        let (mut t, fake) = with_bt("btpromptwake");
+        let now = t.t0;
+        t.app.display.screen_off = 15;
+        t.app.light = Light::Off;
+        let mut state = fake.borrow().state();
+        state.prompt = Some(bt_api::Prompt {
+            address: FakeBt::SPEAKER.into(), name: "Kitchen Speaker".into(),
+            kind: PromptKind::Confirm as i32, code: "731904".into(),
+        });
+        t.app.bt_news(BtNews::State(state.clone()), now);
+        assert_eq!(t.app.light, Light::On);
+        t.app.key_repeat(Key::Enter, now);
+        t.app.key(Key::Help, now);
+        assert!(t.app.bt_calls.is_empty(), "a held key must not approve the new prompt");
+        assert!(screen_text(&t.app).contains("Bluetooth pairing"));
+        if let Some(path) = std::env::var_os("PUPINUI_PAIRING_PREVIEW") {
+            let mut canvas = Canvas::new();
+            t.app.draw(&mut canvas);
+            pupin_gfx::image::save_png(&canvas, std::path::Path::new(&path)).unwrap();
+        }
+        t.app.tick(now + Duration::from_secs(60));
+        assert_eq!(t.app.light, Light::On, "a pending prompt prevents dimming");
+        t.app.in_app = true;
+        assert!(!t.app.bluetooth_prompt_visible(), "another app owns the screen");
+        t.app.in_app = false;
+        state.prompt = None;
+        t.app.bt_news(BtNews::State(state), now + Duration::from_secs(61));
+        t.app.tick(now + Duration::from_secs(61));
+        assert_eq!(t.app.light, Light::Dim, "normal idle policy resumes");
     }
 
     #[test]

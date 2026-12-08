@@ -317,7 +317,7 @@ pub fn bt_status(paired: usize, connected: usize) -> String {
 }
 
 pub fn type_passkey(code: &str) -> String {
-    format!("Code {code}: on a keyboard, type it")
+    format!("Code {code}: on a keyboard")
 }
 
 pub fn disconnected(name: &str) -> String {
@@ -327,6 +327,9 @@ pub fn disconnected(name: &str) -> String {
 pub fn bt_failed(e: &dyn std::fmt::Display) -> String {
     format!("Bluetooth: {e}")
 }
+pub const BT_PAIRING: &str = "Bluetooth pairing";
+pub const BT_MATCH: &str = "Confirm only if they match.";
+pub const BT_OTHER_DEVICE: &str = "Type it on the other device.";
 pub const BT_CODE_HINT: &str = "Enter sends, Esc refuses.";
 
 pub fn bt_confirm(code: &str) -> String {
