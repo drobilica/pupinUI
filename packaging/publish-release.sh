@@ -22,7 +22,12 @@ if release=$(timeout 30 gh release view "$tag" --json isDraft,isPrerelease,asset
         echo "$tag exists but is not a published release with the expected package" >&2
         exit 1
     fi
-    if [ "$(tag_commit)" = "$GITHUB_SHA" ]; then mark_published; fi
+    commit=$(tag_commit) || exit 1
+    if [ -z "$commit" ] || { [[ $GITHUB_REF == refs/tags/* ]] && [ "$commit" != "$GITHUB_SHA" ]; }; then
+        echo "$tag does not point to the expected commit" >&2
+        exit 1
+    fi
+    if [ "$commit" = "$GITHUB_SHA" ]; then mark_published; fi
     echo "$tag already published"
     exit 0
 fi

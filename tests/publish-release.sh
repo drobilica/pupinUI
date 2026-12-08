@@ -22,6 +22,7 @@ esac
 SH
 cat > "$root/bin/git" <<'SH'
 #!/bin/bash
+[ "${TAG_LOOKUP_FAIL:-0}" = 0 ] || exit 1
 printf '%s' "${EXISTING_TAG:-}"
 SH
 chmod +x "$root/bin/"*
@@ -43,14 +44,18 @@ rm "$GITHUB_OUTPUT"
 grep -Fxq dist/pupinui_0.5.0-1_arm64.deb "$LOG"
 rm "$LOG"
 export RELEASE='{"isDraft":false,"isPrerelease":false,"assets":[{"name":"pupinui_0.5.0-1_arm64.deb"}]}'
-publish
-test ! -e "$LOG"
-test ! -e "$GITHUB_OUTPUT"
 export EXISTING_TAG=$'abc\trefs/tags/v0.5.0\n'
-publish
+GITHUB_REF=refs/tags/v0.5.0 GITHUB_REF_NAME=v0.5.0 publish
+test ! -e "$LOG"
 grep -Fxq published=true "$GITHUB_OUTPUT"
-unset EXISTING_TAG
 rm "$GITHUB_OUTPUT"
+export EXISTING_TAG=$'old\trefs/tags/v0.5.0\n'
+publish
+test ! -e "$GITHUB_OUTPUT"
+GITHUB_REF=refs/tags/v0.5.0 GITHUB_REF_NAME=v0.5.0 reject
+TAG_LOOKUP_FAIL=1 reject
+unset EXISTING_TAG
+reject
 export RELEASE='{"isDraft":true,"isPrerelease":false,"assets":[{"name":"pupinui_0.5.0-1_arm64.deb"}]}'
 reject
 export RELEASE='{"isDraft":false,"isPrerelease":false,"assets":[]}'
