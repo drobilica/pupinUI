@@ -40,6 +40,7 @@ pub fn run() -> Result<(), String> {
         wake: crate::jobs::no_wake(),
     };
     let mut app = App::new(config, now);
+    app.seed_history(crate::history::unix_now());
     app.power_news(PowerNews::State(app::sample_power()), now);
     let mut wifi = crate::wifi_link::FakeWifi::default();
     app.wifi_news(WifiNews::State(wifi.state()), now);

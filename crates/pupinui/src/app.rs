@@ -8,6 +8,7 @@ use crate::registry::{self, Source};
 use crate::settings::{self, Layout, Settings};
 use crate::status::{self, Change, Dirs};
 use crate::updates::{self, Updates};
+use crate::history;
 use crate::jobs::{Wake, Worker};
 use crate::{clock, text};
 use pupin_gfx::font::fonts;
@@ -199,6 +200,8 @@ pub struct App {
     clock: String,
     probe: Box<dyn Probe>,
     power_state: Option<PowerState>,
+    battery_history: history::History,
+    battery_span: history::Span,
     wifi: Wifi,
     bt: Bt,
     about: About,
@@ -307,6 +310,12 @@ fn builtin(png: &[u8]) -> Image {
 }
 
 impl App {
+    /// Seven days of made-up history for the simulator.
+    #[cfg(feature = "sim")]
+    pub fn seed_history(&mut self, now: u64) {
+        self.battery_history = history::demo(now);
+    }
+
     pub fn new(cfg: Config, now: Instant) -> App {
         let mut app = App {
             settings: cfg.settings,
@@ -337,6 +346,8 @@ impl App {
             clock: String::new(),
             probe: cfg.probe,
             power_state: None,
+            battery_history: history::History::default(),
+            battery_span: history::Span::Day,
             wifi: Wifi::None,
             bt: Bt::None,
             about: About::default(),
@@ -1221,7 +1232,11 @@ impl App {
         }
         self.power_state = state;
         let battery = self.battery();
-        ui::set_battery(battery.map(|b| b.pct.min(100) as u8), battery.is_some_and(|b| b.charging()));
+        let reading = battery.map(|b| (b.pct.min(100) as u8, b.charging()));
+        ui::set_battery(reading.map(|(pct, _)| pct), reading.is_some_and(|(_, charging)| charging));
+        if let Some((pct, charging)) = reading {
+            self.battery_history.record(history::unix_now(), pct, charging);
+        }
         self.show_shutdown(now);
         self.battery_alarms(now);
     }
@@ -1810,6 +1825,10 @@ impl App {
             Page::Bluetooth => self.blue_rows(),
             _ => 0,
         };
+        if page == Page::Battery && k == Key::Right {
+            self.battery_span = self.battery_span.next();
+            return;
+        }
         match k {
             Key::Esc => return self.pop(),
             _ if rows == 0 && matches!(page, Page::Sound | Page::Wifi | Page::Bluetooth) => return,
@@ -1917,6 +1936,7 @@ impl App {
             Screen::Home if self.moving.is_some() => vec![soft(text::CANCEL, Key::Esc), soft(text::DONE, Key::Enter)],
             Screen::Home => vec![soft(text::KEYS, Key::Help), soft(text::MOVE, MOVE_KEY), soft(text::OPEN, Key::Enter)],
             Screen::Settings { .. } => vec![BACK, soft(text::OPEN, Key::Enter)],
+            Screen::Page { page: Page::Battery, .. } => vec![BACK, soft(self.battery_span.other(), Key::Right)],
             Screen::Page { page: Page::Display, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::Sound, .. } if self.snd_available().is_some() => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::Wifi, sel } => match (sel, self.wlan_present()) {
@@ -1971,6 +1991,7 @@ impl App {
     fn help_keys(&self) -> Vec<(&'static str, &'static str)> {
         let mut keys = match self.top() {
             Screen::Home => vec![("←↑↓→", text::HELP_MOVE), ("ENT 7-8", text::HELP_OPEN), ("a-z", text::HELP_TYPE), ("6", text::HELP_REORDER), ("ESC", text::HELP_POWER)],
+            Screen::Page { page: Page::Battery, .. } => vec![("→ 7-8", text::HELP_RANGE), ("ESC 4-5", text::HELP_BACK)],
             Screen::Page { page: Page::Display | Page::Sound, .. } => vec![("↑↓", text::HELP_MOVE), ("← → 7-8", text::HELP_CHANGE), ("ESC 4-5", text::HELP_BACK)],
             Screen::Page { page: Page::Wifi, .. } => vec![("↑↓", text::HELP_MOVE), ("← →", text::HELP_ON_OFF), ("ENT 7-8", text::HELP_CONNECT), ("6", text::HELP_SCAN_FORGET), ("ESC 4-5", text::HELP_BACK)],
             Screen::Page { page: Page::Bluetooth, .. } => vec![("↑↓", text::HELP_MOVE), ("← →", text::HELP_ON_OFF), ("ENT 7-8", text::HELP_BT_CONNECT), ("6", text::HELP_SCAN_FORGET), ("ESC 4-5", text::HELP_BACK)],
@@ -2185,26 +2206,7 @@ impl App {
                 let rows: Vec<Row> = POWER_ROWS.iter().map(|l| Row { label: l, right: "", right_tone: Tone::Dim }).collect();
                 ui::list(c, th, IN_X, IN_Y, IN_W, rows.len(), &rows, sel);
             }
-            Page::Battery => match self.battery() {
-                None => ui::message(c, th, IN_Y, text::NO_BATTERY, &[]),
-                Some(b) => {
-                    let mut rows = vec![(text::LEVEL, format!("{}%", b.pct)), (text::STATE, b.status.clone())];
-                    if let Some(v) = b.voltage_mv {
-                        rows.push((text::VOLTAGE, format!("{}.{:02} V", v / 1000, v % 1000 / 10)));
-                    }
-                    if let Some(i) = b.current_ma {
-                        rows.push((text::CURRENT, format!("{i} mA")));
-                    }
-                    if let Some(t) = b.temp_c10 {
-                        rows.push((text::TEMPERATURE, format!("{}.{} °C", t / 10, (t % 10).abs())));
-                    }
-                    if let Some(n) = b.cycles {
-                        rows.push((text::CYCLES, n.to_string()));
-                    }
-                    let rows: Vec<(&str, &str)> = rows.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                    ui::fields(c, th, IN_Y, 14 * ui::CELL_W, &rows);
-                }
-            },
+            Page::Battery => self.draw_battery(c, th),
             Page::About => {
                 let a = &self.about;
                 let date = clock::date(&clock::now(), &clock::time_locale());
@@ -2357,6 +2359,75 @@ impl App {
                 let body: Vec<&str> = now.as_deref().into_iter().chain([why.as_str()]).collect();
                 ui::message(c, th, IN_Y, &title, &body);
             }
+        }
+    }
+
+    fn draw_battery(&self, c: &mut Canvas, th: &Theme) {
+        const X: i32 = 30;
+        const RIGHT: i32 = W - 4;
+        const TOP: i32 = 20;
+        const BASE: i32 = 96;
+        const GAP: i32 = 2;
+        const STATS: i32 = 118;
+        let f = &fonts().s;
+        let Some(b) = self.battery() else {
+            ui::message(c, th, IN_Y, text::NO_BATTERY, &[]);
+            return;
+        };
+        let bars = self.battery_history.bars(history::unix_now(), self.battery_span);
+        for (i, y) in [TOP, (TOP + BASE) / 2, BASE].into_iter().enumerate() {
+            c.hline(X, y, RIGHT - X, th.rule);
+            f.draw(c, 4, [16, 48, 80][i], ["100", "50", "0"][i], th.dim);
+        }
+        let n = bars.len() as i32;
+        let bw = (RIGHT - X - GAP * (n - 1)) / n;
+        let height = BASE - TOP;
+        for (i, bar) in bars.iter().enumerate() {
+            let Some(bar) = bar else { continue };
+            let h = i32::from(bar.pct.min(100)) * height / 100;
+            if h == 0 {
+                continue;
+            }
+            let col = if bar.pct <= 15 { th.tx } else if bar.charging { th.hero } else { th.live };
+            c.fill(X + i as i32 * (bw + GAP), BASE - h, bw, h, col);
+        }
+        if bars.iter().all(Option::is_none) {
+            f.draw(c, X + 8, TOP + 16, text::NO_HISTORY, th.dim);
+        }
+        f.draw(c, X, BASE + 2, self.battery_span.ago(), th.dim);
+        f.draw(c, RIGHT - f.width("now"), BASE + 2, "now", th.dim);
+        c.hline(4, 114, W - 8, th.rule);
+        let pct = b.pct.min(100);
+        let big = format!("{pct}%");
+        let big_col = if pct <= 15 { th.tx } else { th.hero };
+        let l = &fonts().l;
+        l.draw(c, 4, STATS, &big, big_col);
+        let x = 4 + l.width(&big) + 10;
+        let room = ((W - 4 - x) / ui::CELL_W) as usize;
+        let mut title = Vec::new();
+        if !b.status.is_empty() {
+            title.push(b.status.clone());
+        }
+        if let Some(n) = b.cycles {
+            title.push(format!("{n} cycles"));
+        }
+        let mut detail = Vec::new();
+        if let Some(v) = b.voltage_mv {
+            detail.push(format!("{}.{:02} V", v / 1000, v % 1000 / 10));
+        }
+        if let Some(i) = b.current_ma {
+            detail.push(format!("{i} mA"));
+        }
+        if let Some(t) = b.temp_c10 {
+            detail.push(format!("{}.{} °C", t / 10, (t % 10).abs()));
+        }
+        let mut y = STATS;
+        if !title.is_empty() {
+            f.draw(c, x, y, &ui::fit_chars(&title.join(" · "), room), th.text);
+            y += CELL_H;
+        }
+        if !detail.is_empty() {
+            f.draw(c, x, y, &ui::fit_chars(&detail.join(" · "), room), th.dim);
         }
     }
 
@@ -2771,6 +2842,30 @@ mod tests {
 
     fn low_toast(t: &T) -> bool {
         t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains('%'))
+    }
+
+    #[test]
+    fn the_battery_page_charts_a_day_and_switches_to_a_week() {
+        let mut t = setup("battery-chart", &[]);
+        let t0 = t.t0;
+        t.app.battery_history = history::demo(history::unix_now());
+        t.app.key(Key::Enter, t0);
+        t.app.key(Key::Down, t0);
+        t.app.key(Key::Enter, t0);
+        let mut c = Canvas::new();
+        t.app.draw(&mut c);
+        let text = t.app.text_dump(&c);
+        assert!(text.contains("24h ago"), "{text}");
+        assert!(text.contains("now"), "{text}");
+        assert!(text.contains("66%"), "{text}");
+        assert!(text.contains("Discharging"), "{text}");
+        assert!(c.layout_problems().is_empty(), "{:?}", c.layout_problems());
+        t.app.key(Key::Right, t0);
+        t.app.draw(&mut c);
+        let text = t.app.text_dump(&c);
+        assert!(text.contains("7d ago"), "{text}");
+        assert!(text.contains("24 hours"), "{text}");
+        assert!(c.layout_problems().is_empty(), "{:?}", c.layout_problems());
     }
 
     #[test]

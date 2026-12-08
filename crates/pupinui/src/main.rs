@@ -11,6 +11,7 @@ mod control;
 #[cfg(target_os = "linux")]
 mod device;
 mod display_link;
+mod history;
 mod home;
 mod jobs;
 mod megalink;

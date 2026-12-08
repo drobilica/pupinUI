@@ -60,13 +60,8 @@ pub const UNLOCK_HINT: &str = "Press a key 3 times or hold TAB";
 pub const POWERING_OFF: &str = "Powering off…";
 pub const REBOOTING: &str = "Rebooting…";
 
-pub const LEVEL: &str = "Level";
-pub const STATE: &str = "State";
-pub const VOLTAGE: &str = "Voltage";
-pub const CURRENT: &str = "Current";
-pub const TEMPERATURE: &str = "Temperature";
-pub const CYCLES: &str = "Cycles";
 pub const NO_BATTERY: &str = "No battery found.";
+pub const NO_HISTORY: &str = "No history yet.";
 
 pub const VERSION: &str = "Version";
 pub const DEVICE: &str = "Device";
@@ -93,6 +88,7 @@ pub const HELP_TYPE: &str = "jump; F Z X C with Shift";
 pub const HELP_POWER: &str = "lock, power menu";
 pub const HELP_BACK: &str = "back";
 pub const HELP_CHANGE: &str = "change value";
+pub const HELP_RANGE: &str = "change range";
 pub const HELP_VOLUME: &str = "volume, mute";
 pub const HELP_BRIGHT: &str = "brightness";
 pub const HELP_SHOT: &str = "screenshot";
