@@ -25,7 +25,7 @@ cat > "$root/bin/git" <<'SH'
 printf '%s' "${EXISTING_TAG:-}"
 SH
 chmod +x "$root/bin/"*
-export PATH="$root/bin:$PATH" LOG="$root/create.log"
+export PATH="$root/bin:$PATH" LOG="$root/create.log" GITHUB_OUTPUT="$root/output.log"
 export GITHUB_SHA=abc GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main
 publish() { "$root/packaging/publish-release.sh"; }
 reject() {
@@ -38,11 +38,19 @@ reject() {
 publish
 grep -Fxq v0.5.0 "$LOG"
 grep -Fxq abc "$LOG"
+grep -Fxq published=true "$GITHUB_OUTPUT"
+rm "$GITHUB_OUTPUT"
 grep -Fxq dist/pupinui_0.5.0-1_arm64.deb "$LOG"
 rm "$LOG"
 export RELEASE='{"isDraft":false,"isPrerelease":false,"assets":[{"name":"pupinui_0.5.0-1_arm64.deb"}]}'
 publish
 test ! -e "$LOG"
+test ! -e "$GITHUB_OUTPUT"
+export EXISTING_TAG=$'abc\trefs/tags/v0.5.0\n'
+publish
+grep -Fxq published=true "$GITHUB_OUTPUT"
+unset EXISTING_TAG
+rm "$GITHUB_OUTPUT"
 export RELEASE='{"isDraft":true,"isPrerelease":false,"assets":[{"name":"pupinui_0.5.0-1_arm64.deb"}]}'
 reject
 export RELEASE='{"isDraft":false,"isPrerelease":false,"assets":[]}'

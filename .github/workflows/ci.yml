@@ -15,6 +15,9 @@ jobs:
     runs-on: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: tests/publish-release.sh
@@ -28,6 +31,12 @@ jobs:
           repository: drobilica/pupin-sdk
           ref: v0.19.0
           path: sdk
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: |
+            . -> target
+            sdk -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --no-default-features
       - run: cargo build --manifest-path sdk/Cargo.toml --locked -p megalink -p megalink-sim
       - run: cargo build --manifest-path sdk/Cargo.toml --locked -p pupin-gfx --example hello --no-default-features
@@ -36,22 +45,26 @@ jobs:
   deb:
     outputs:
       version: ${{ steps.version.outputs.version }}
-    needs: [test, simulator]
     runs-on: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v5
       - run: rustup target add aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: musl-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: packaging/build-deb.sh
       - uses: actions/upload-artifact@v5
         with:
           name: pupinui-deb
           path: dist/*.deb
           retention-days: 14
+          compression-level: 0
       - id: version
         run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
 
   release:
-    needs: deb
+    needs: [test, simulator, deb]
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -66,6 +79,17 @@ jobs:
           name: pupinui-deb
           path: dist
       - name: publish a new version
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: packaging/publish-release.sh
+      - name: refresh APT
+        if: steps.publish.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_APT_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "GH_APT_TOKEN not configured; scheduled APT refresh remains enabled"
+          else
+            timeout 30 gh api -X POST repos/drobilica/apt/dispatches -f event_type=publish
+          fi
