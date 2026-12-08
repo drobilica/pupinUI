@@ -8,13 +8,15 @@ framebuffer. Shipped as the `pupinui` Debian package through drobilica.com/apt.
 ```sh
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
+tests/publish-release.sh
 ./deploy.sh   # device check over ADB, or SSH to $PUPINUI_HOST / the git-ignored `.pupinui-host`
 ```
 
 If no device address is set, ask the owner for it; never put it in the repo.
 
-Releases: bump the version in `Cargo.toml`, push a `vX.Y.Z` tag; CI builds the `.deb` and the
-apt repo picks it up. Helpers under `/usr/lib/pupinos/` belong to the pupinOS repo.
+Releases: an intentional version bump in `Cargo.toml` (with updated `Cargo.lock`) authorizes
+publication. Green main CI publishes each new version once as a `vX.Y.Z` release; apt picks it up.
+Helpers under `/usr/lib/pupinos/` belong to the pupinOS repo.
 
 ## How changes are made
 
@@ -38,7 +40,8 @@ pupin-docs). The feature plan, the work queue and when to ask the owner are in p
    Small fixes, docs and follow-ups to a reviewed feature get no review of their own.
    **Decisions** that come up along the way go to one fresh Fable subagent, given the question,
    options and constraints; its call stands. The owner is asked only for what needs their
-   hands (hardware, reflash), public releases, secrets, deleting data or spending.
+   hands (hardware, reflash), public releases other than authorized automatic UI releases,
+   secrets, deleting data or spending.
 5. **Push.** When 2-4 pass, commit and push to `main` without asking, then report the commit
    hash and what changed. Do not push failing, unverified or experimental work.
    Network and git commands run under `timeout`.

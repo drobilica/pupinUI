@@ -288,8 +288,8 @@ aarch64-unknown-linux-musl`:
 ```
 
 `deploy.sh` reaches the device over USB debugging (ADB) or SSH (`PUPINUI_HOST=user@host` or
-`.pupinui-host`). It installs a `<version>-1+dev<time>` package, so apt keeps it until the next
-release.
+`.pupinui-host`). It installs a `<version>-1+dev<time>` package, so apt keeps it until a release with a
+newer workspace version.
 
 On the device it runs as the normal login user (`pupinui device`), with access to the
 framebuffer and input.
@@ -297,8 +297,10 @@ framebuffer and input.
 ### Package
 
 `packaging/build-deb.sh` builds `dist/pupinui_<version>-<rev>_arm64.deb` on any Linux host.
-CI builds it on every push; a `v<version>` tag publishes it as a release, and from there to
-the pupinOS apt repository. The package installs:
+CI builds it on every push. After tests and simulator checks pass on main, a new workspace
+version (minor or patch) is published once as a tagged GitHub release. The pupinOS apt
+repository picks it up within the hour. Same-version pushes do not replace published packages.
+The package installs:
 
 - `pupinui.service`: starts the home screen at boot as the first user (uid 1000), needing
   only the screen and keyboard, no login session. Status and message folders are under
