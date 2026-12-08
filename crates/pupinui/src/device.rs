@@ -197,6 +197,7 @@ pub fn run() -> io::Result<()> {
             probe: Box::new(RealProbe),
             adb: (!virtual_device).then(|| adb::Helper::find().map(|h| Box::new(h) as Box<dyn adb::Adb>)).flatten(),
             megalink: (!virtual_device).then(|| crate::megalink::find().map(|h| Box::new(h) as Box<dyn crate::megalink::Megalink>)).flatten(),
+            ssh: (!virtual_device).then(crate::ssh::find).flatten(),
             updates: (!virtual_device).then(|| crate::updates::find().map(|h| Box::new(h) as Box<dyn crate::updates::Updates>)).flatten(),
             leds: (!virtual_device).then(|| "/sys/class/leds".into()),
             selftest: (!virtual_device).then(|| Box::new(crate::selftest::find()) as _),

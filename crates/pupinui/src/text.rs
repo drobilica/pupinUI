@@ -88,7 +88,6 @@ pub const HELP_TYPE: &str = "jump; F Z X C with Shift";
 pub const HELP_POWER: &str = "lock, power menu";
 pub const HELP_BACK: &str = "back";
 pub const HELP_CHANGE: &str = "change value";
-pub const HELP_RANGE: &str = "change range";
 pub const HELP_VOLUME: &str = "volume, mute";
 pub const HELP_BRIGHT: &str = "brightness";
 pub const HELP_SHOT: &str = "screenshot";

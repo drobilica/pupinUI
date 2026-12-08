@@ -25,6 +25,7 @@ mod settings;
 #[cfg(feature = "sim")]
 mod sim;
 mod sound_link;
+mod ssh;
 mod status;
 mod term;
 mod text;

@@ -171,6 +171,9 @@ pub fn sample_power() -> PowerState {
     PowerState { battery: Some(battery), ..Default::default() }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatteryView { Overview, Week, Detail, Health }
+
 pub struct App {
     pub settings: Settings,
     pub display: DisplaySettings,
@@ -201,7 +204,8 @@ pub struct App {
     probe: Box<dyn Probe>,
     power_state: Option<PowerState>,
     battery_history: history::History,
-    battery_span: history::Span,
+    battery_view: BatteryView,
+    battery_day: usize,
     wifi: Wifi,
     bt: Bt,
     about: About,
@@ -212,6 +216,8 @@ pub struct App {
     adb: Option<Box<dyn Adb>>,
     megalink: Option<Box<dyn crate::megalink::Megalink>>,
     megalink_on: bool,
+    ssh: Option<Box<dyn crate::ssh::Ssh>>,
+    ssh_on: Option<bool>,
     updates: Option<Box<dyn Updates>>,
     upd: updates::Status,
     upd_poll: Option<Instant>,
@@ -280,6 +286,7 @@ enum DevRow {
     Approved,
     Megalink,
     WirelessLink,
+    Ssh,
 }
 
 pub struct Config {
@@ -292,6 +299,7 @@ pub struct Config {
     pub adb: Option<Box<dyn Adb>>,
     /// The megaLink switch, offered only with a helper.
     pub megalink: Option<Box<dyn crate::megalink::Megalink>>,
+    pub ssh: Option<Box<dyn crate::ssh::Ssh>>,
     /// Settings → Updates, offered only with a helper.
     pub updates: Option<Box<dyn Updates>>,
     /// The LED class folder holding the 5 V output switches.
@@ -347,7 +355,8 @@ impl App {
             probe: cfg.probe,
             power_state: None,
             battery_history: history::History::default(),
-            battery_span: history::Span::Day,
+            battery_view: BatteryView::Overview,
+            battery_day: 6,
             wifi: Wifi::None,
             bt: Bt::None,
             about: About::default(),
@@ -357,6 +366,8 @@ impl App {
             adb: cfg.adb,
             megalink: cfg.megalink,
             megalink_on: false,
+            ssh: cfg.ssh,
+            ssh_on: None,
             updates: cfg.updates,
             upd: updates::Status::default(),
             upd_poll: None,
@@ -953,6 +964,7 @@ impl App {
                 v.push(DevRow::WirelessLink);
             }
         }
+        if self.ssh.is_some() { v.push(DevRow::Ssh); }
         v
     }
 
@@ -983,6 +995,23 @@ impl App {
             }
         }
         self.dirty = true;
+    }
+
+    fn ssh_refresh(&mut self) {
+        self.ssh_on = self.ssh.as_ref().and_then(|s| s.on().ok());
+        self.dirty = true;
+    }
+
+    fn ssh_toggle(&mut self, now: Instant) {
+        self.ssh_refresh();
+        if let (Some(ssh), Some(on)) = (&self.ssh, self.ssh_on) {
+            if let Err(e) = ssh.set(!on) {
+                self.toast(format!("SSH: {e}"), true, now);
+            }
+        } else {
+            self.toast("SSH status unavailable", true, now);
+        }
+        self.ssh_refresh();
     }
 
     fn megalink_toggle(&mut self, now: Instant) {
@@ -1046,7 +1075,7 @@ impl App {
                 c.1 = Page::Missing(text::PORTS);
             }
         }
-        if self.adb.is_some() || self.megalink.is_some() {
+        if self.adb.is_some() || self.megalink.is_some() || self.ssh.is_some() {
             v.insert(4, (text::DEVELOPER, Page::Developer));
         }
         v
@@ -1669,6 +1698,7 @@ impl App {
                         if page == Page::Developer {
                             self.adb_refresh(true);
                             self.megalink_refresh();
+                            self.ssh_refresh();
                         }
                         if page == Page::Updates {
                             self.upd_refresh(now);
@@ -1825,8 +1855,18 @@ impl App {
             Page::Bluetooth => self.blue_rows(),
             _ => 0,
         };
-        if page == Page::Battery && k == Key::Right {
-            self.battery_span = self.battery_span.next();
+        if page == Page::Battery {
+            match (self.battery_view, k) {
+                (BatteryView::Overview, Key::Right) => { self.battery_view = BatteryView::Week; self.battery_day = 6; }
+                (BatteryView::Overview, Key::Enter) => self.battery_view = BatteryView::Health,
+                (BatteryView::Overview, Key::Esc | Key::Left) => self.pop(),
+                (BatteryView::Week | BatteryView::Detail, Key::Left) => self.battery_day = self.battery_day.saturating_sub(1),
+                (BatteryView::Week | BatteryView::Detail, Key::Right) => self.battery_day = (self.battery_day + 1).min(6),
+                (BatteryView::Week, Key::Enter) => self.battery_view = BatteryView::Detail,
+                (BatteryView::Week | BatteryView::Health, Key::Esc) => self.battery_view = BatteryView::Overview,
+                (BatteryView::Detail, Key::Esc) => self.battery_view = BatteryView::Week,
+                _ => {}
+            }
             return;
         }
         match k {
@@ -1903,6 +1943,7 @@ impl App {
             }
             Page::Ports if matches!(k, Key::Left | Key::Right | Key::Enter) => self.port_toggle(sel.min(PORTS.len() - 1), now),
             Page::Developer if self.dev_row(sel) == Some(DevRow::Usb) && matches!(k, Key::Left | Key::Right | Key::Enter) => self.adb_toggle(now),
+            Page::Developer if self.dev_row(sel) == Some(DevRow::Ssh) && matches!(k, Key::Left | Key::Right | Key::Enter) => self.ssh_toggle(now),
             Page::Developer if self.dev_row(sel) == Some(DevRow::Megalink) && matches!(k, Key::Left | Key::Right | Key::Enter) => self.megalink_toggle(now),
             Page::Developer if self.dev_row(sel) == Some(DevRow::Approved) && matches!(k, Key::Enter | Key::Right) => {
                 self.stack.push(Screen::Page { page: Page::Computers, sel: 0 });
@@ -1936,7 +1977,11 @@ impl App {
             Screen::Home if self.moving.is_some() => vec![soft(text::CANCEL, Key::Esc), soft(text::DONE, Key::Enter)],
             Screen::Home => vec![soft(text::KEYS, Key::Help), soft(text::MOVE, MOVE_KEY), soft(text::OPEN, Key::Enter)],
             Screen::Settings { .. } => vec![BACK, soft(text::OPEN, Key::Enter)],
-            Screen::Page { page: Page::Battery, .. } => vec![BACK, soft(self.battery_span.other(), Key::Right)],
+            Screen::Page { page: Page::Battery, .. } => match self.battery_view {
+                BatteryView::Overview => vec![BACK, soft("Health", Key::Enter), soft("7 days", Key::Right)],
+                BatteryView::Week => vec![BACK, soft("View day", Key::Enter)],
+                BatteryView::Detail | BatteryView::Health => vec![BACK],
+            },
             Screen::Page { page: Page::Display, .. } => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::Sound, .. } if self.snd_available().is_some() => vec![BACK, soft(text::CHANGE, Key::Right)],
             Screen::Page { page: Page::Wifi, sel } => match (sel, self.wlan_present()) {
@@ -1991,7 +2036,7 @@ impl App {
     fn help_keys(&self) -> Vec<(&'static str, &'static str)> {
         let mut keys = match self.top() {
             Screen::Home => vec![("←↑↓→", text::HELP_MOVE), ("ENT 7-8", text::HELP_OPEN), ("a-z", text::HELP_TYPE), ("6", text::HELP_REORDER), ("ESC", text::HELP_POWER)],
-            Screen::Page { page: Page::Battery, .. } => vec![("→ 7-8", text::HELP_RANGE), ("ESC 4-5", text::HELP_BACK)],
+            Screen::Page { page: Page::Battery, .. } => vec![("← →", "history / select day"), ("ENT", "view day / health"), ("ESC 4-5", text::HELP_BACK)],
             Screen::Page { page: Page::Display | Page::Sound, .. } => vec![("↑↓", text::HELP_MOVE), ("← → 7-8", text::HELP_CHANGE), ("ESC 4-5", text::HELP_BACK)],
             Screen::Page { page: Page::Wifi, .. } => vec![("↑↓", text::HELP_MOVE), ("← →", text::HELP_ON_OFF), ("ENT 7-8", text::HELP_CONNECT), ("6", text::HELP_SCAN_FORGET), ("ESC 4-5", text::HELP_BACK)],
             Screen::Page { page: Page::Bluetooth, .. } => vec![("↑↓", text::HELP_MOVE), ("← →", text::HELP_ON_OFF), ("ENT 7-8", text::HELP_BT_CONNECT), ("6", text::HELP_SCAN_FORGET), ("ESC 4-5", text::HELP_BACK)],
@@ -2135,7 +2180,7 @@ impl App {
                 0 => (text::OFF.into(), Tone::Dim),
                 _ => (text::ON.into(), Tone::Live),
             },
-            Page::Developer if self.adb_on() || self.megalink_on => (text::ON.into(), Tone::Live),
+            Page::Developer if self.adb_on() || self.megalink_on || self.ssh_on == Some(true) => (text::ON.into(), Tone::Live),
             Page::Developer => (text::OFF.into(), Tone::Dim),
             Page::Coming(_) => (text::COMING.into(), Tone::Dim),
             Page::Missing(_) => (text::NOT_AVAILABLE.into(), Tone::Dim),
@@ -2233,6 +2278,7 @@ impl App {
                 let on = self.adb_on();
                 let onoff = |on: bool| format!("← {} →", if on { text::ON } else { text::OFF });
                 let (usb, ml) = (onoff(on), onoff(self.megalink_on));
+                let ssh = self.ssh_on.map_or_else(|| "Unknown".into(), onoff);
                 let count = self.computers.len().to_string();
                 let dev = self.dev_rows();
                 let rows: Vec<Row> = dev
@@ -2241,6 +2287,7 @@ impl App {
                         DevRow::Usb => Row { label: text::USB_DEBUGGING, right: &usb, right_tone: Tone::Live },
                         DevRow::Approved => Row { label: text::APPROVED, right: &count, right_tone: Tone::Dim },
                         DevRow::Megalink => Row { label: text::MEGALINK, right: &ml, right_tone: Tone::Live },
+                        DevRow::Ssh => Row { label: "SSH server", right: &ssh, right_tone: Tone::Live },
                         DevRow::WirelessLink => Row { label: "megaLink Wi-Fi", right: "", right_tone: Tone::Dim },
                     })
                     .collect();
@@ -2252,6 +2299,9 @@ impl App {
                     for (i, s) in text::MEGALINK_NOTE.iter().enumerate() {
                         line(c, i as i32, s);
                     }
+                } else if dev.get(sel) == Some(&DevRow::Ssh) {
+                    line(c, 0, "Start or stop SSH for this boot.");
+                    line(c, 1, "Existing login credentials apply.");
                 } else if dev.get(sel) == Some(&DevRow::WirelessLink) {
                     line(c, 0, "Pair and manage devices here");
                     line(c, 1, "using the built-in keyboard.");
@@ -2365,7 +2415,6 @@ impl App {
     fn draw_battery(&self, c: &mut Canvas, th: &Theme) {
         const X: i32 = 30;
         const RIGHT: i32 = W - 4;
-        const TOP: i32 = 20;
         const BASE: i32 = 96;
         const GAP: i32 = 2;
         const STATS: i32 = 118;
@@ -2374,60 +2423,91 @@ impl App {
             ui::message(c, th, IN_Y, text::NO_BATTERY, &[]);
             return;
         };
-        let bars = self.battery_history.bars(history::unix_now(), self.battery_span);
-        for (i, y) in [TOP, (TOP + BASE) / 2, BASE].into_iter().enumerate() {
+        if self.battery_view == BatteryView::Health {
+            let mut rows = vec![("Level", format!("{}%", b.pct)), ("State", b.status.clone())];
+            if let Some(v) = b.voltage_mv { rows.push(("Voltage", format!("{}.{:02} V", v / 1000, v % 1000 / 10))); }
+            if let Some(i) = b.current_ma { rows.push(("Current", format!("{i} mA"))); }
+            if let Some(t) = b.temp_c10 { rows.push(("Temperature", format!("{}.{} °C", t / 10, (t % 10).abs()))); }
+            if let Some(n) = b.cycles { rows.push(("Charge cycles", n.to_string())); }
+            let rows: Vec<_> = rows.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            ui::fields(c, th, IN_Y, 14 * ui::CELL_W, &rows);
+            return;
+        }
+        let now = history::unix_now();
+        let weekly = self.battery_view == BatteryView::Week;
+        let detailed = self.battery_view == BatteryView::Detail;
+        let ago = 6 - self.battery_day;
+        let end = if detailed { now.saturating_sub(ago as u64 * history::DAY) } else { now };
+        let bars = self.battery_history.bars(end, if weekly { history::Span::Week } else { history::Span::Day });
+        let top = if weekly || detailed { 40 } else { 20 };
+        if weekly {
+            f.draw(c, X, 18, "Daily range / avg (%)", th.text);
+        } else if detailed {
+            let label = if ago == 0 { "Last 24 hours".into() } else { format!("24h ending {ago}d ago") };
+            let left = if self.battery_day > 0 { "← " } else { "  " };
+            let right = if self.battery_day < 6 { " →" } else { "" };
+            f.draw(c, X, 18, &format!("{left}{label}{right}"), th.text);
+        }
+        for (y, label) in [top, (top + BASE) / 2, BASE].into_iter().zip(["100", "50", "0"]) {
             c.hline(X, y, RIGHT - X, th.rule);
-            f.draw(c, 4, [16, 48, 80][i], ["100", "50", "0"][i], th.dim);
+            f.draw(c, 4, (y - f.ch / 2).max(16), label, th.dim);
         }
         let n = bars.len() as i32;
         let bw = (RIGHT - X - GAP * (n - 1)) / n;
-        let height = BASE - TOP;
+        let height = BASE - top;
+        let at_y = |pct: u8| BASE - i32::from(pct) * height / 100;
         for (i, bar) in bars.iter().enumerate() {
             let Some(bar) = bar else { continue };
-            let h = i32::from(bar.pct.min(100)) * height / 100;
-            if h == 0 {
-                continue;
+            let x = X + i as i32 * (bw + GAP);
+            if weekly {
+                let col = if i == self.battery_day { th.hero } else { th.live };
+                c.fill(x + bw / 4, at_y(bar.max), bw / 2, (at_y(bar.min) - at_y(bar.max)).max(1), col);
+                c.fill(x + 2, at_y(bar.pct), bw - 4, 2, th.text);
+            } else {
+                let col = if bar.pct <= 15 { th.tx } else if bar.charging { th.hero } else { th.live };
+                c.fill(x, at_y(bar.pct), bw, (BASE - at_y(bar.pct)).max(1), col);
             }
-            let col = if bar.pct <= 15 { th.tx } else if bar.charging { th.hero } else { th.live };
-            c.fill(X + i as i32 * (bw + GAP), BASE - h, bw, h, col);
         }
         if bars.iter().all(Option::is_none) {
-            f.draw(c, X + 8, TOP + 16, text::NO_HISTORY, th.dim);
+            f.draw(c, X + 8, top + 16, text::NO_HISTORY, th.dim);
         }
-        f.draw(c, X, BASE + 2, self.battery_span.ago(), th.dim);
-        f.draw(c, RIGHT - f.width("now"), BASE + 2, "now", th.dim);
+        if weekly {
+            for (i, label) in ["-6d", "-5d", "-4d", "-3d", "-2d", "-1d", "now"].into_iter().enumerate() {
+                let center = X + i as i32 * (bw + GAP) + bw / 2;
+                let selected = i == self.battery_day;
+                if selected { c.fill(center - 16, BASE + 2, 32, 16, th.hero); }
+                f.draw(c, center - f.width(label) / 2, BASE + 2, label, if selected { th.bg } else { th.dim });
+            }
+        } else {
+            let start_label = if detailed && ago > 0 { format!("{}d ago", ago + 1) } else { history::Span::Day.ago().into() };
+            f.draw(c, X, BASE + 2, &start_label, th.dim);
+            let label = if detailed && ago > 0 { format!("{ago}d ago") } else { "now".into() };
+            f.draw(c, RIGHT - f.width(&label), BASE + 2, &label, th.dim);
+        }
         c.hline(4, 114, W - 8, th.rule);
+        if weekly || detailed {
+            let summary = if weekly { bars[self.battery_day] } else { self.battery_history.bars(end, history::Span::Week)[6] };
+            if let Some(bar) = summary {
+                f.draw(c, 4, STATS, &format!("Low {}%  High {}%", bar.min, bar.max), th.text);
+                f.draw(c, 4, STATS + CELL_H, &format!("Average {}%", bar.pct), th.dim);
+            } else {
+                f.draw(c, 4, STATS, text::NO_HISTORY, th.dim);
+            }
+            return;
+        }
         let pct = b.pct.min(100);
         let big = format!("{pct}%");
-        let big_col = if pct <= 15 { th.tx } else { th.hero };
         let l = &fonts().l;
-        l.draw(c, 4, STATS, &big, big_col);
+        l.draw(c, 4, STATS, &big, if pct <= 15 { th.tx } else { th.hero });
         let x = 4 + l.width(&big) + 10;
         let room = ((W - 4 - x) / ui::CELL_W) as usize;
-        let mut title = Vec::new();
-        if !b.status.is_empty() {
-            title.push(b.status.clone());
-        }
-        if let Some(n) = b.cycles {
-            title.push(format!("{n} cycles"));
-        }
-        let mut detail = Vec::new();
-        if let Some(v) = b.voltage_mv {
-            detail.push(format!("{}.{:02} V", v / 1000, v % 1000 / 10));
-        }
-        if let Some(i) = b.current_ma {
-            detail.push(format!("{i} mA"));
-        }
-        if let Some(t) = b.temp_c10 {
-            detail.push(format!("{}.{} °C", t / 10, (t % 10).abs()));
-        }
-        let mut y = STATS;
-        if !title.is_empty() {
-            f.draw(c, x, y, &ui::fit_chars(&title.join(" · "), room), th.text);
-            y += CELL_H;
-        }
-        if !detail.is_empty() {
-            f.draw(c, x, y, &ui::fit_chars(&detail.join(" · "), room), th.dim);
+        f.draw(c, x, STATS, &ui::fit_chars(&b.status, room), th.text);
+        if let Some(minutes) = self.battery_history.estimate_minutes(now, pct as u8, b.charging()) {
+            let suffix = if b.charging() { "to full" } else { "left" };
+            f.draw(c, x, STATS + CELL_H, &ui::fit_chars(&format!("~{}h {:02}m {suffix}", minutes / 60, minutes % 60), room), th.dim);
+        } else {
+            let unavailable = b.current_ma.map_or_else(|| "No estimate yet".into(), |i| format!("No estimate · {i} mA"));
+            f.draw(c, x, STATS + CELL_H, &ui::fit_chars(&unavailable, room), th.dim);
         }
     }
 
@@ -2691,6 +2771,7 @@ mod tests {
             probe: Box::new(FakeProbe),
             adb,
             megalink: None,
+            ssh: None,
             updates: None,
             leds: None,
             selftest: None,
@@ -2845,6 +2926,21 @@ mod tests {
     }
 
     #[test]
+    fn the_battery_page_explains_an_unavailable_runtime_estimate() {
+        let mut t = setup("battery-no-estimate", &[]);
+        t.app.key(Key::Enter, t.t0);
+        t.app.key(Key::Down, t.t0);
+        t.app.key(Key::Enter, t.t0);
+        let mut c = Canvas::new();
+        t.app.draw(&mut c);
+        let text = t.app.text_dump(&c);
+        assert!(text.contains("No estimate"), "{text}");
+        assert!(text.contains("-210 mA"), "{text}");
+        assert!(!text.contains("Estimating"), "{text}");
+        assert!(c.layout_problems().is_empty(), "{:?}", c.layout_problems());
+    }
+
+    #[test]
     fn the_battery_page_charts_a_day_and_switches_to_a_week() {
         let mut t = setup("battery-chart", &[]);
         let t0 = t.t0;
@@ -2859,12 +2955,37 @@ mod tests {
         assert!(text.contains("now"), "{text}");
         assert!(text.contains("66%"), "{text}");
         assert!(text.contains("Discharging"), "{text}");
+        assert!(text.contains("~3h 40m left"), "{text}");
         assert!(c.layout_problems().is_empty(), "{:?}", c.layout_problems());
         t.app.key(Key::Right, t0);
         t.app.draw(&mut c);
         let text = t.app.text_dump(&c);
-        assert!(text.contains("7d ago"), "{text}");
-        assert!(text.contains("24 hours"), "{text}");
+        assert!(text.contains("Daily range / avg (%)"), "{text}");
+        assert!(text.contains("-6d"), "{text}");
+        assert!(text.contains("now"), "{text}");
+        assert!(text.contains("View day"), "{text}");
+        t.app.key(Key::Left, t0);
+        t.app.key(Key::Enter, t0);
+        t.app.draw(&mut c);
+        assert!(t.app.text_dump(&c).contains("24h ending 1d ago"));
+        assert!(c.layout_problems().is_empty(), "{:?}", c.layout_problems());
+        t.app.key(Key::Left, t0);
+        t.app.draw(&mut c);
+        assert!(t.app.text_dump(&c).contains("24h ending 2d ago"));
+        t.app.key(Key::Right, t0);
+        t.app.draw(&mut c);
+        assert!(t.app.text_dump(&c).contains("24h ending 1d ago"));
+        for _ in 0..8 { t.app.key(Key::Left, t0); }
+        assert_eq!(t.app.battery_day, 0);
+        for _ in 0..8 { t.app.key(Key::Right, t0); }
+        assert_eq!(t.app.battery_day, 6);
+        t.app.key(Key::Left, t0);
+        t.app.key(Key::Esc, t0);
+        assert_eq!(t.app.battery_day, 5);
+        t.app.key(Key::Esc, t0);
+        t.app.key(Key::Enter, t0);
+        t.app.draw(&mut c);
+        assert!(t.app.text_dump(&c).contains("Charge cycles"));
         assert!(c.layout_problems().is_empty(), "{:?}", c.layout_problems());
     }
 
@@ -4068,6 +4189,24 @@ mod tests {
         t.app.key(Key::Left, t0);
         assert!(!ml.0.borrow().0 && !t.app.megalink_on, "off");
         assert!(!t.app.adb_on(), "USB debugging untouched");
+    }
+
+    #[test]
+    fn ssh_server_can_be_started_and_stopped_from_developer() {
+        let mut t = setup("ssh-toggle", &[]);
+        t.app.ssh = Some(Box::new(crate::ssh::FakeSsh::default()));
+        t.app.key(Key::Enter, t.t0);
+        for _ in 0..4 { t.app.key(Key::Down, t.t0); }
+        t.app.key(Key::Enter, t.t0);
+        assert_eq!(t.app.ssh_on, Some(false));
+        let mut c = Canvas::new();
+        t.app.draw(&mut c);
+        assert!(t.app.text_dump(&c).contains("SSH server"));
+        assert!(c.layout_problems().is_empty(), "{:?}", c.layout_problems());
+        t.app.key(Key::Enter, t.t0);
+        assert_eq!(t.app.ssh_on, Some(true));
+        t.app.key(Key::Enter, t.t0);
+        assert_eq!(t.app.ssh_on, Some(false));
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub fn run() -> Result<(), String> {
     let mut link = adb::Link::new(socket);
     let config = Config { settings, settings_path: Some(settings_path), sources, dirs: Some(dirs.clone()), probe: Box::new(FakeProbe), adb: Some(Box::new(helper)), updates: Some(Box::new(updates)),
         megalink: Some(Box::new(crate::megalink::find().unwrap_or_else(|| adb::Helper::at(samples_dir().with_file_name("fake-megalink"))))),
+        ssh: Some(Box::new(crate::ssh::FakeSsh::default())),
         leds: Some(fake_leds()),
         selftest: Some(Box::new(crate::selftest::find())),
         selftest_file: crate::selftest::results_path(),

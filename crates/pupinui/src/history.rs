@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const HOUR: u64 = 3600;
 pub const DAY: u64 = 24 * HOUR;
 const KEEP: u64 = 7 * DAY;
-const SAMPLE_GAP: u64 = 5 * 60;
+const SAMPLE_GAP: u64 = 10 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
@@ -16,6 +16,8 @@ pub struct Sample {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bar {
+    pub min: u8,
+    pub max: u8,
     pub pct: u8,
     pub charging: bool,
 }
@@ -49,19 +51,7 @@ impl Span {
         }
     }
 
-    pub fn next(self) -> Span {
-        match self {
-            Span::Day => Span::Week,
-            Span::Week => Span::Day,
-        }
-    }
 
-    pub fn other(self) -> &'static str {
-        match self {
-            Span::Day => "7 days",
-            Span::Week => "24 hours",
-        }
-    }
 }
 
 #[derive(Default)]
@@ -72,7 +62,7 @@ pub struct History {
 impl History {
     pub fn record(&mut self, at: u64, pct: u8, charging: bool) {
         let sample = Sample { at, pct: pct.min(100), charging };
-        if let Some(last) = self.samples.last_mut().filter(|s| sample.at >= s.at && sample.at - s.at < SAMPLE_GAP) {
+        if let Some(last) = self.samples.last_mut().filter(|s| sample.at >= s.at && sample.at / SAMPLE_GAP == s.at / SAMPLE_GAP) {
             *last = sample;
             return;
         }
@@ -85,6 +75,27 @@ impl History {
         self.samples.drain(..drop);
     }
 
+    pub fn estimate_minutes(&self, now: u64, pct: u8, charging: bool) -> Option<u64> {
+        let mut recent = self.samples.iter().rev().filter(|s| s.at <= now);
+        let last = recent.next()?;
+        if now - last.at > SAMPLE_GAP || last.charging != charging {
+            return None;
+        }
+        let mut first = last;
+        for sample in recent {
+            if now - sample.at > 3 * HOUR || sample.charging != charging || first.at - sample.at > HOUR {
+                break;
+            }
+            first = sample;
+        }
+        let elapsed = last.at - first.at;
+        if elapsed < HOUR { return None; }
+        let delta = if charging { last.pct.checked_sub(first.pct)? } else { first.pct.checked_sub(last.pct)? };
+        if delta < 3 { return None; }
+        let remaining = if charging { 100 - pct.min(100) } else { pct };
+        Some((u64::from(remaining) * elapsed / u64::from(delta) / 60).min(24 * 60))
+    }
+
     pub fn bars(&self, now: u64, span: Span) -> Vec<Option<Bar>> {
         let step = span.seconds();
         (0..span.slots())
@@ -94,12 +105,16 @@ impl History {
                 let mut sum = 0u32;
                 let mut count = 0u32;
                 let mut last = None;
+                let mut min = 100;
+                let mut max = 0;
                 for s in self.samples.iter().filter(|s| s.at > from && s.at <= to) {
+                    min = min.min(s.pct);
+                    max = max.max(s.pct);
                     sum += u32::from(s.pct);
                     count += 1;
                     last = Some(*s);
                 }
-                (count > 0).then(|| Bar { pct: (sum / count).min(100) as u8, charging: last.is_some_and(|s: Sample| s.charging) })
+                (count > 0).then(|| Bar { min, max, pct: (sum / count).min(100) as u8, charging: last.is_some_and(|s: Sample| s.charging) })
             })
             .collect()
     }
@@ -143,12 +158,12 @@ mod tests {
         h.record(now, 80, true);
         let day = h.bars(now, Span::Day);
         assert_eq!(day.len(), 24);
-        assert_eq!(day[22], Some(Bar { pct: 40, charging: false }));
-        assert_eq!(day[23], Some(Bar { pct: 80, charging: true }));
+        assert_eq!(day[22], Some(Bar { min: 20, max: 60, pct: 40, charging: false }));
+        assert_eq!(day[23], Some(Bar { min: 80, max: 80, pct: 80, charging: true }));
         assert_eq!(day[0], None);
         let week = h.bars(now, Span::Week);
         assert_eq!(week.len(), 7);
-        assert_eq!(week[6], Some(Bar { pct: 50, charging: true }));
+        assert_eq!(week[6], Some(Bar { min: 20, max: 80, pct: 50, charging: true }));
         assert_eq!(week[5], None);
     }
 
@@ -158,9 +173,29 @@ mod tests {
         let mut h = History::default();
         h.record(now - 8 * DAY, 70, false);
         h.record(now, 60, false);
-        assert_eq!(h.bars(now, Span::Week)[6], Some(Bar { pct: 60, charging: false }));
+        assert_eq!(h.bars(now, Span::Week)[6], Some(Bar { min: 60, max: 60, pct: 60, charging: false }));
         h.record(now + 60, 50, true);
-        assert_eq!(h.bars(now + 60, Span::Week)[6], Some(Bar { pct: 50, charging: true }));
+        assert_eq!(h.bars(now + 60, Span::Week)[6], Some(Bar { min: 50, max: 50, pct: 50, charging: true }));
+    }
+
+    #[test]
+    fn frequent_readings_keep_a_full_day_of_samples() {
+        let start = 1_700_000_100;
+        let mut h = History::default();
+        for minute in 0..=24 * 60 {
+            h.record(start + minute * 60, 60, false);
+        }
+        assert_eq!(h.samples.len(), 145);
+        assert!(h.bars(start + DAY, Span::Day).iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn estimates_use_only_the_current_charging_spell() {
+        let now = 1_700_000_000;
+        let h = demo(now);
+        assert_eq!(h.estimate_minutes(now, 66, false), Some(220));
+        assert_eq!(h.estimate_minutes(now, 66, true), None);
+        assert_eq!(h.estimate_minutes(now + HOUR, 66, false), None);
     }
 
     #[test]
@@ -171,6 +206,6 @@ mod tests {
         assert!(week.iter().all(Option::is_some), "{week:?}");
         let day = h.bars(now, Span::Day);
         assert!(day.iter().all(Option::is_some), "{day:?}");
-        assert_eq!(day[23], Some(Bar { pct: 66, charging: false }));
+        assert_eq!(day[23], Some(Bar { min: 66, max: 66, pct: 66, charging: false }));
     }
 }
