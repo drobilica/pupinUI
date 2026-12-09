@@ -5,14 +5,26 @@ ui=$1
 sdk=$2
 run_dir=$(mktemp -d)
 pid=
+address=
 cleanup() {
+    local status=$?
+    if (( status != 0 )); then
+        if [[ -n $address ]]; then
+            link text > "$run_dir/screen.txt" 2>&1 || true
+            link "shot:$run_dir/failure.png" >> "$run_dir/simulator.log" 2>&1 || true
+        fi
+        printf 'Simulator failure artifacts: %s\n' "$run_dir" >&2
+    fi
     if [[ -n $pid ]]; then
         kill "$pid" 2>/dev/null || true
         wait "$pid" || true
     fi
-    rm -rf "$run_dir"
+    if (( status == 0 )); then rm -rf "$run_dir"; fi
+    return "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir "$run_dir/apps"
 cat > "$run_dir/apps/demo.desktop" <<DESKTOP
@@ -23,7 +35,7 @@ Exec="$sdk/examples/hello"
 X-Pupin-Text=true
 DESKTOP
 
-"$sdk/megalink-sim" --ui "$ui" --apps "$run_dir/apps" > "$run_dir/address" &
+"$sdk/megalink-sim" --ui "$ui" --apps "$run_dir/apps" > "$run_dir/address" 2> "$run_dir/simulator.log" &
 pid=$!
 for _ in {1..50}; do
     [[ -s $run_dir/address ]] && break
