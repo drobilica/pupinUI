@@ -35,6 +35,9 @@ Built first for the M5Stack CardputerZero: a 320x170 panel and a small keyboard.
 | Settings | Wi-Fi, Bluetooth (including headphones), brightness, screen-off timer, Wi-Fi off after idle, sound, battery, Ext/Grove 5V (off at boot), Updates, About with a self-test, USB debugging, megaLink, reset settings, power off and reboot |
 | Terminal | a 40x9 shell on the device keyboard |
 
+Battery Settings keeps up to seven days of readings across reboots. The launcher reads the
+gauge every ten minutes while the power engine is reachable.
+
 Settings talks to pupinOS's engines for the battery, display, Wi-Fi, Bluetooth and sound;
 Updates uses apt.
 

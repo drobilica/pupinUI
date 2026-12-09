@@ -1,6 +1,9 @@
 [Unit]
 Description=pupinUI home screen
-After=pupinos-firstboot.service systemd-udev-trigger.service
+DefaultDependencies=no
+After=systemd-remount-fs.service pupinos-firstboot.service systemd-udev-trigger.service adbd.socket
+Conflicts=shutdown.target
+Before=shutdown.target
 OnFailure=pupinui-console.service
 StartLimitIntervalSec=0
 
@@ -12,6 +15,7 @@ RestartPreventExitStatus=1
 RestartSec=1
 RuntimeDirectory=pupinui
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
 StateDirectory=pupinui
 Environment=PUPINUI_RUNTIME=/run/pupinui XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
 

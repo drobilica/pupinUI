@@ -324,6 +324,16 @@ impl App {
         self.battery_history = history::demo(now);
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn load_battery_history(&mut self, state_dir: PathBuf) {
+        self.battery_history = history::History::open(state_dir.join("battery-history.txt"));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn save_battery_history(&mut self) {
+        self.battery_history.flush();
+    }
+
     pub fn new(cfg: Config, now: Instant) -> App {
         let mut app = App {
             settings: cfg.settings,
@@ -411,10 +421,11 @@ impl App {
             st_run: 0,
         };
         app.refresh_all(now);
-        app.adb_refresh(false);
-        app.megalink_refresh();
-        app.upd_refresh(now);
         app
+    }
+
+    pub fn start_usb_debugging(&mut self) {
+        self.adb_refresh(false);
     }
 
     fn upd_refresh(&mut self, now: Instant) {
@@ -1279,6 +1290,7 @@ impl App {
         ui::set_battery(reading.map(|(pct, _)| pct), reading.is_some_and(|(_, charging)| charging));
         if let Some((pct, charging)) = reading {
             self.battery_history.record(history::unix_now(), pct, charging);
+            self.dirty |= matches!(self.top(), Screen::Page { page: Page::Battery, .. });
         }
         self.show_shutdown(now);
         self.battery_alarms(now);
@@ -1780,7 +1792,11 @@ impl App {
                 self.prefix.clear();
                 if let Some(e) = self.entries.get(self.sel) {
                     match e.target {
-                        Target::Settings => self.stack.push(Screen::Settings { sel: 0 }),
+                        Target::Settings => {
+                            self.megalink_refresh();
+                            self.upd_refresh(now);
+                            self.stack.push(Screen::Settings { sel: 0 });
+                        }
                         Target::Terminal => self.term_open(now),
                         Target::App(i) => {
                             self.save_settings();
@@ -2810,6 +2826,7 @@ mod tests {
             wake: crate::jobs::no_wake(),
         };
         let mut app = App::new(cfg, t0);
+        app.start_usb_debugging();
         app.power_news(PowerNews::State(sample_power()), t0);
         T { app, wifi: None, bt: None, sound: None, root, t0 }
     }

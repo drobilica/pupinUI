@@ -1,11 +1,14 @@
 //! Battery charge over time, as the bars the Battery page draws.
 
+use std::fmt::Write as _;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const HOUR: u64 = 3600;
 pub const DAY: u64 = 24 * HOUR;
 const KEEP: u64 = 7 * DAY;
-const SAMPLE_GAP: u64 = 10 * 60;
+pub const SAMPLE_GAP: u64 = 10 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
@@ -57,22 +60,67 @@ impl Span {
 #[derive(Default)]
 pub struct History {
     samples: Vec<Sample>,
+    path: Option<PathBuf>,
+    dirty: bool,
 }
 
 impl History {
+    pub fn open(path: PathBuf) -> Self {
+        let mut history = Self::default();
+        match std::fs::read_to_string(&path) {
+            Ok(data) => {
+                let oldest = unix_now().saturating_sub(KEEP);
+                for line in data.lines() {
+                    let fields: Vec<_> = line.split_ascii_whitespace().collect();
+                    let [at, pct, charging] = fields.as_slice() else { continue };
+                    let (Ok(at), Ok(pct), Ok(charging)) = (at.parse::<u64>(), pct.parse::<u8>(), charging.parse::<bool>()) else { continue };
+                    if at >= oldest && pct <= 100 {
+                        history.record(at, pct, charging);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("pupinui: read battery history: {e}"),
+        }
+        history.path = Some(path);
+        history.dirty = false;
+        history
+    }
+
     pub fn record(&mut self, at: u64, pct: u8, charging: bool) {
         let sample = Sample { at, pct: pct.min(100), charging };
-        if let Some(last) = self.samples.last_mut().filter(|s| sample.at >= s.at && sample.at / SAMPLE_GAP == s.at / SAMPLE_GAP) {
-            *last = sample;
+        let bucket = at / SAMPLE_GAP;
+        let index = self.samples.partition_point(|s| s.at / SAMPLE_GAP < bucket);
+        if let Some(slot) = self.samples.get_mut(index).filter(|s| s.at / SAMPLE_GAP == bucket) {
+            if at >= slot.at {
+                self.dirty |= *slot != sample;
+                *slot = sample;
+            }
             return;
         }
-        if self.samples.last().is_some_and(|s| sample.at < s.at) {
-            return;
-        }
-        self.samples.push(sample);
         let cut = at.saturating_sub(KEEP);
-        let drop = self.samples.iter().position(|s| s.at >= cut).unwrap_or(self.samples.len());
-        self.samples.drain(..drop);
+        self.samples.insert(index, sample);
+        self.samples.drain(..self.samples.partition_point(|s| s.at < cut));
+        self.dirty = true;
+        self.flush();
+    }
+
+    pub fn flush(&mut self) {
+        let Some(path) = self.path.as_deref().filter(|_| self.dirty) else { return };
+        match self.write(path) {
+            Ok(()) => self.dirty = false,
+            Err(e) => eprintln!("pupinui: write battery history: {e}"),
+        }
+    }
+
+    fn write(&self, path: &Path) -> io::Result<()> {
+        let mut data = String::new();
+        for Sample { at, pct, charging } in &self.samples {
+            let _ = writeln!(data, "{at} {pct} {charging}");
+        }
+        let temporary = path.with_extension("tmp");
+        std::fs::write(&temporary, data)?;
+        std::fs::rename(temporary, path)
     }
 
     pub fn estimate_minutes(&self, now: u64, pct: u8, charging: bool) -> Option<u64> {
@@ -147,6 +195,28 @@ pub fn demo(now: u64) -> History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_survive_reopening_and_keep_the_latest_reading_in_each_slot() {
+        let path = std::env::temp_dir().join(format!("pupinui-history-{}.txt", std::process::id()));
+        let start = unix_now() / SAMPLE_GAP * SAMPLE_GAP - HOUR;
+        std::fs::write(&path, "bad line\n").unwrap();
+        let mut h = History::open(path.clone());
+        h.record(start, 80, false);
+        h.record(start + SAMPLE_GAP, 75, false);
+        h.record(start + SAMPLE_GAP + 1, 74, true);
+        h.flush();
+        let mut h = History::open(path.clone());
+        h.record(start - SAMPLE_GAP, 83, false);
+        assert_eq!(h.bars(start - SAMPLE_GAP, Span::Day)[23].unwrap().pct, 83);
+        let h = History::open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(h.samples, [
+            Sample { at: start - SAMPLE_GAP, pct: 83, charging: false },
+            Sample { at: start, pct: 80, charging: false },
+            Sample { at: start + SAMPLE_GAP + 1, pct: 74, charging: true },
+        ]);
+    }
 
     #[test]
     fn a_slot_averages_its_samples_and_uses_the_last_charging_flag() {

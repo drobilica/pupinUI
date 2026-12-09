@@ -6,7 +6,9 @@ use prost::Message;
 use pupin_engine::api::power::{self as api, Event, Get, Happened, Op, PowerOff, Reboot, State};
 use std::os::fd::RawFd;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const SAMPLE_EVERY: Duration = Duration::from_secs(crate::history::SAMPLE_GAP);
 
 /// What the app learns from the engine.
 #[derive(Debug, PartialEq)]
@@ -18,7 +20,10 @@ pub enum PowerNews {
     ShutdownFailed(String),
 }
 
-pub struct PowerLink(EngineLink);
+pub struct PowerLink {
+    link: EngineLink,
+    sample_at: Instant,
+}
 
 impl PowerLink {
     /// Connects at once; the first news is the current state.
@@ -28,19 +33,27 @@ impl PowerLink {
 
     fn open_at(socket: PathBuf, now: Instant) -> (PowerLink, Vec<PowerNews>) {
         let (link, news) = EngineLink::open(api::NAME, socket, api::call(Op::Get(Get {})), now);
-        (PowerLink(link), from_link(news))
+        (PowerLink { link, sample_at: now + SAMPLE_EVERY }, from_link(news))
     }
 
     pub fn fd(&self) -> Option<RawFd> {
-        self.0.fd()
+        self.link.fd()
     }
 
-    pub fn retry_at(&self) -> Option<Instant> {
-        self.0.retry_at()
+    pub fn deadline(&self) -> Option<Instant> {
+        self.link.retry_at().or_else(|| self.fd().map(|_| self.sample_at))
     }
 
     pub fn poll(&mut self, now: Instant) -> Vec<PowerNews> {
-        from_link(self.0.poll(now))
+        if now >= self.sample_at {
+            self.sample_at = now + SAMPLE_EVERY;
+            if self.fd().is_some() {
+                let mut news = self.link.call(api::call(Op::Get(Get {})), false, now);
+                news.retain(|n| !matches!(n, LinkNews::Failed(_)));
+                return from_link(news);
+            }
+        }
+        from_link(self.link.poll(now))
     }
 
     /// Asks for a power off or reboot; a failure comes back as [`PowerNews::ShutdownFailed`].
@@ -49,7 +62,7 @@ impl PowerLink {
             Power::Off => Op::PowerOff(PowerOff {}),
             Power::Reboot => Op::Reboot(Reboot {}),
         };
-        from_link(self.0.call(api::call(op), true, now))
+        from_link(self.link.call(api::call(op), true, now))
     }
 }
 

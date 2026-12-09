@@ -1,4 +1,4 @@
-use super::{PowerLink, PowerNews};
+use super::{PowerLink, PowerNews, SAMPLE_EVERY};
 use crate::app::Power;
 use prost::Message;
 use pupin_engine::api::power::{self as api, Happened, Op, Shutdown, State};
@@ -83,12 +83,26 @@ fn a_missing_engine_is_retried_and_a_request_reconnects_first() {
     let path = socket("restart");
     let (mut link, news) = PowerLink::open_at(path.clone(), Instant::now());
     assert_eq!(news, [PowerNews::Unreachable]);
-    assert!(link.retry_at().is_some() && link.fd().is_none());
+    assert!(link.deadline().is_some() && link.fd().is_none());
     let host = serve(&path);
     let news = link.request(Power::Off, Instant::now());
     assert!(matches!(&news[..], [PowerNews::Reconnected(_), PowerNews::State(_)]), "{news:?}");
-    assert!(link.retry_at().is_none() && link.fd().is_some());
+    assert!(link.deadline().is_some() && link.fd().is_some());
     assert!(wait_for_news(&mut link).is_empty(), "the request's own event was not left behind");
+    drop(link);
+    host.join().unwrap();
+}
+
+#[test]
+fn a_quiet_engine_is_sampled_at_the_history_deadline() {
+    let path = socket("sample");
+    let host = serve(&path);
+    let now = Instant::now();
+    let (mut link, _) = PowerLink::open_at(path, now);
+    assert_eq!(link.deadline(), Some(now + SAMPLE_EVERY));
+    assert!(link.poll(now).is_empty());
+    assert_eq!(link.poll(now + SAMPLE_EVERY), [PowerNews::State(State::default())]);
+    assert_eq!(link.deadline(), Some(now + SAMPLE_EVERY * 2));
     drop(link);
     host.join().unwrap();
 }

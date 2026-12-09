@@ -16,6 +16,8 @@ use crate::status::{self, Dirs, Watcher};
 use pupin_gfx::fb::Framebuffer;
 use megalink_proto::{Body, Done, Envelope, Failure, FailureCode, State, Text};
 use pupin_gfx::input::{Keyboard, Source};
+use pupin_gfx::gfx::{H, Rgb, W};
+use pupin_gfx::image::Image;
 use pupin_gfx::{Canvas, Key};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -155,9 +157,18 @@ fn open_keyboard() -> io::Result<Keyboard> {
     }
 }
 
+fn boot_splash(canvas: &mut Canvas, fb: &mut Framebuffer) -> io::Result<()> {
+    let logo = Image::decode(&include_bytes!("../assets/boot-logo.png")[..])?;
+    canvas.clear(Rgb(8, 8, 16));
+    canvas.blit(&logo, (W - logo.w as i32) / 2, (H - logo.h as i32) / 2);
+    fb.present(canvas)?;
+    Ok(())
+}
+
 pub fn run() -> io::Result<()> {
     let virtual_device = pupin_gfx::virtual_device::dir().is_some();
     let ready = status::runtime_dir().join("ready");
+    let show_splash = !virtual_device && !ready.exists();
     let _ = std::fs::remove_file(&ready);
     let mut marked_ready = false;
     let sigfd = signal_fd()?;
@@ -165,6 +176,14 @@ pub fn run() -> io::Result<()> {
     if let Err(e) = fb.reset_panel() {
         eprintln!("pupinui: panel reset: {e}");
     }
+    let mut canvas = Canvas::new();
+    if show_splash {
+        match boot_splash(&mut canvas, &mut fb) {
+            Ok(()) => eprintln!("pupinui: boot logo presented"),
+            Err(e) => eprintln!("pupinui: boot logo: {e}"),
+        }
+    }
+    let uevents = (!virtual_device).then(|| uevent_socket().map_err(|e| eprintln!("pupinui: uevents: {e}")).ok()).flatten();
     let mut kb = open_keyboard()?;
     let cfg = settings::config_dir();
     let settings_path = cfg.join("settings.txt");
@@ -207,8 +226,13 @@ pub fn run() -> io::Result<()> {
         },
         now,
     );
+    if show_splash {
+        app.draw(&mut canvas);
+        fb.present(&canvas)?;
+        eprintln!("pupinui: first Home frame presented");
+    }
+    app.start_usb_debugging();
     let timer = Timer::new()?;
-    let uevents = (!virtual_device).then(|| uevent_socket().map_err(|e| eprintln!("pupinui: uevents: {e}")).ok()).flatten();
     let mut bridge = None;
     if bridge_on && wake_fd >= 0 {
         match pupin_gfx::bridge::token(&cfg).and_then(|t| pupin_gfx::bridge::Server::start(("127.0.0.1", crate::BRIDGE_PORT), crate::BRIDGE_MAGIC, t, move || wake())) {
@@ -219,6 +243,9 @@ pub fn run() -> io::Result<()> {
     let start_watch = |app: &App| Watcher::start(dirs.as_ref(), &app.app_dirs()).map_err(|e| eprintln!("pupinui: inotify: {e}")).ok();
     let mut watcher = start_watch(&app);
     app.refresh_all(now);
+    if !virtual_device && let Some(dir) = std::env::var_os("STATE_DIRECTORY") {
+        app.load_battery_history(dir.into());
+    }
     let (mut power, news) = PowerLink::open(now);
     for n in news {
         app.power_news(n, now);
@@ -239,7 +266,6 @@ pub fn run() -> io::Result<()> {
     for n in news {
         app.sound_news(n, now);
     }
-    let mut canvas = Canvas::new();
     let mut lit = app.light;
     let mut link = (!virtual_device).then(|| adb::Link::new(adb::Link::socket_path()));
     let mut control = Control::bind().map_err(|e| eprintln!("pupinui: control socket: {e}")).ok();
@@ -322,6 +348,9 @@ pub fn run() -> io::Result<()> {
             if !marked_ready {
                 let _ = pupin_gfx::screen_privacy::clear_after_present();
                 marked_ready = std::fs::write(&ready, b"").is_ok();
+                if marked_ready && show_splash {
+                    eprintln!("pupinui: Home ready for input");
+                }
             }
         }
         if std::mem::take(&mut app.shot) {
@@ -378,7 +407,7 @@ pub fn run() -> io::Result<()> {
                 last_state = Some(st);
             }
         }
-        let next = [pairing.as_ref().and_then(crate::pairing::Dialog::deadline), app.next_deadline(now), kb.repeat_at(), power.retry_at(), display.retry_at(), wifi.retry_at(), bt.retry_at(), sound.retry_at(), link.as_ref().and_then(adb::Link::retry_at)].into_iter().flatten().min();
+        let next = [pairing.as_ref().and_then(crate::pairing::Dialog::deadline), app.next_deadline(now), kb.repeat_at(), power.deadline(), display.retry_at(), wifi.retry_at(), bt.retry_at(), sound.retry_at(), link.as_ref().and_then(adb::Link::retry_at)].into_iter().flatten().min();
         timer.arm(next, now);
         let mut fds = vec![
             pfd(Some(kb.as_raw_fd())),
@@ -492,7 +521,7 @@ pub fn run() -> io::Result<()> {
         if ready(4) && uevents.as_ref().is_some_and(input_uevents) {
             kb.rescan();
         }
-        if ready(9) || power.retry_at().is_some_and(|t| t <= now) {
+        if ready(9) || power.deadline().is_some_and(|t| t <= now) {
             for n in power.poll(now) {
                 app.power_news(n, now);
             }
@@ -534,6 +563,7 @@ pub fn run() -> io::Result<()> {
         }
     };
     app.save_settings();
+    app.save_battery_history();
     drop(bridge);
     canvas.px.fill(0);
     if let Some(mut dialog) = pairing.take() {
@@ -608,7 +638,7 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
             signal_group(group, libc::SIGKILL);
             kill_at = None;
         }
-        timer.arm(earliest(kill_at, power.retry_at()), now);
+        timer.arm(earliest(kill_at, power.deadline()), now);
         let mut fds = vec![pfd(Some(sigfd.as_raw_fd())), pfd(Some(timer.0.as_raw_fd())), pfd(power.fd()), pfd(Some(kb.as_raw_fd()))];
         fds.extend(control.iter().flat_map(|c| c.fds()).map(|f| pfd(Some(f))));
         poll(&mut fds);
@@ -661,7 +691,7 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
                 last_esc = Some(now);
             }
         }
-        if fds[2].revents != 0 || power.retry_at().is_some_and(|t| now >= t) {
+        if fds[2].revents != 0 || power.deadline().is_some_and(|t| now >= t) {
             for n in power.poll(now) {
                 app.power_news(n, now);
             }
