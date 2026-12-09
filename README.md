@@ -113,9 +113,9 @@ most 10 s and does not keep the screen on.
 
 The battery, power off and reboot come from pupinOS's power engine (`pupinos-system`), the
 same one megaLink and scripts use. At 15% battery pupinUI shows a warning once and the
-battery turns red; the warning comes back after charging or above 18%. At 3% (two readings
+battery turns red; the warning comes back after charging or above 18%. At 7% (two readings
 5 s apart, and a cell voltage that agrees) it counts down 10 s and powers off cleanly.
-Plugging in a charger stops the countdown, and so does the gauge reading 6% or more. If
+Plugging in a charger stops the countdown, and so does the gauge reading 10% or more. If
 power off fails, it is not tried again until the battery is no longer empty. This also
 works while an app is running: the app is asked to quit first. A power off or reboot asked
 for elsewhere (`megalink call:power:reboot`) shows here too.
