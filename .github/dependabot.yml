@@ -1,0 +1,28 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+      exclude: [megalink-proto, pupin-engine, pupin-gfx]
+    allow:
+      - dependency-type: all
+    groups:
+      pupin-sdk:
+        patterns: [megalink-proto, pupin-engine, pupin-gfx]
+      cryptography:
+        patterns: [aead, argon2, base16ct, base64ct, blake2, blake3, block-buffer, chacha20, chacha20poly1305, cipher, cmov, const-oid, constant_time_eq, crypto-bigint, crypto-common, ctutils, curve25519-dalek, curve25519-dalek-derive, der, digest, ecdsa, elliptic-curve, ff, fiat-crypto, getrandom, group, hkdf, hmac, hybrid-array, inout, opaque-ke, p256, password-hash, pkcs8, poly1305, primefield, primeorder, rand, rand_chacha, rand_core, ring, sec1, serdect, sha2, signature, snow, spki, subtle, universal-hash, untrusted, voprf, wnaf, zeroize, zeroize_derive]
+      compatible:
+        patterns: ["*"]
+        update-types: [patch, minor]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

@@ -165,6 +165,7 @@ impl FakeBt {
             }
             Op::StopScan(_) => vec![BtNews::State(self.state())],
             Op::Watch(_) => self.done(Job::Watching, "", ""),
+            Op::TrackerSound(t) => self.done(Job::TrackerSound, &t.address, "unsupported"),
             Op::SetRadio(r) => {
                 self.radio = r.on;
                 self.devices.iter_mut().for_each(|d| d.connected &= r.on);
