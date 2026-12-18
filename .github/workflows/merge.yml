@@ -1,5 +1,7 @@
 name: Merge tested Cargo updates
 on:
+  schedule:
+    - cron: '37 6 * * *'
   workflow_run:
     workflows: [ci]
     types: [completed]
@@ -12,6 +14,7 @@ permissions:
 jobs:
   merge:
     if: >-
+      github.event_name == 'schedule' ||
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.actor.login == 'dependabot[bot]' &&
@@ -27,7 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: drobilica/pupin-sdk
-          ref: d659c39713b101165f64875317c4bfb24d0a6c0f
+          ref: 0b135f59716c81ff61530d60d271500ee35478fc
           path: policy
           persist-credentials: false
       - run: python3 -I policy/tools/merge.py
