@@ -463,7 +463,7 @@ pub fn run() -> io::Result<()> {
         if ready(0) || kb.repeat_at().is_some_and(|t| t <= now) {
             for p in kb.read(now) {
                 if app.mirror && p.source != Source::Remote {
-                    if local_double_esc(&p, &mut local_esc, now)
+                    if double_esc(&p, &mut local_esc, now)
                         && app.set_mirror(false, now)
                         && let Some(c) = control.as_mut()
                     {
@@ -674,7 +674,7 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
         if fds[3].revents != 0 {
             for p in kb.read(now) {
                 if app.mirror && p.source != Source::Remote {
-                    if local_double_esc(&p, &mut local_esc, now) && app.set_mirror(false, now) {
+                    if double_esc(&p, &mut local_esc, now) && app.set_mirror(false, now) {
                         show_light(display, app, now);
                         if let Some(c) = control.as_mut() {
                             c.broadcast(&state_event(app, Some(&entry.id)));
@@ -682,13 +682,7 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
                     }
                     continue;
                 }
-                if p.repeat || p.key != Key::Esc {
-                    continue;
-                }
-                if last_esc.is_some_and(|t| now.duration_since(t) <= crate::app::DOUBLE_ESC) {
-                    stop = true;
-                }
-                last_esc = Some(now);
+                stop |= double_esc(&p, &mut last_esc, now);
             }
         }
         if fds[2].revents != 0 || power.deadline().is_some_and(|t| now >= t) {
@@ -714,8 +708,12 @@ fn show_light(display: &mut DisplayLink, app: &mut App, now: Instant) {
     }
 }
 
-fn local_double_esc(p: &pupin_gfx::input::Press, last: &mut Option<Instant>, now: Instant) -> bool {
-    if p.repeat || p.key != Key::Esc {
+fn double_esc(p: &pupin_gfx::input::Press, last: &mut Option<Instant>, now: Instant) -> bool {
+    if p.key != Key::Esc {
+        *last = None;
+        return false;
+    }
+    if p.repeat {
         return false;
     }
     if last.is_some_and(|t| now.duration_since(t) <= app::DOUBLE_ESC) {
@@ -806,6 +804,18 @@ fn end_group(group: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_esc_requires_consecutive_presses() {
+        let mut last = None;
+        let now = Instant::now();
+        let mut press = |key, repeat| double_esc(&pupin_gfx::input::Press { key, repeat, source: Source::Builtin }, &mut last, now);
+        assert!(!press(Key::Esc, false));
+        assert!(!press(Key::Down, false));
+        assert!(!press(Key::Esc, false));
+        assert!(!press(Key::Esc, true));
+        assert!(press(Key::Esc, false));
+    }
 
     #[test]
     fn leftovers_in_the_app_group_are_killed() {
