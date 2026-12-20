@@ -527,6 +527,12 @@ pub mod tests {
         unsafe { (Framework::from_fd(OwnedFd::from_raw_fd(fds[0])), OwnedFd::from_raw_fd(fds[1])) }
     }
 
+    fn disconnect(fd: OwnedFd) {
+        // A concurrent fork can hold a copy until exec, delaying EOF after close.
+        // SAFETY: fd owns a connected socket.
+        assert_eq!(unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) }, 0);
+    }
+
     fn put(fd: &OwnedFd, msg: &[u8]) {
         // SAFETY: sending our bytes on our socket.
         assert_eq!(unsafe { libc::send(fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) }, msg.len() as isize);
@@ -590,7 +596,7 @@ pub mod tests {
         assert_eq!(get(&adbd), b"OK");
         assert_eq!(get(&adbd), b"NO");
         put(&adbd, b"CKk");
-        drop(adbd);
+        disconnect(adbd);
         assert_eq!(fw.recv(), (vec![Msg::Connected("k".into())], false));
     }
 
@@ -634,7 +640,7 @@ pub mod tests {
         assert_eq!(link.poll(t0), vec![Event::Msg(Msg::Prompt(KEY.into()))]);
         link.send(Reply::Deny);
         assert_eq!(get(&adbd), b"NO");
-        drop(adbd);
+        disconnect(adbd);
         assert_eq!(link.poll(t0), vec![Event::Lost]);
         assert_eq!(link.retry_at(), Some(t0 + RETRY_FIRST));
         link.poll(t0 + RETRY_FIRST);
