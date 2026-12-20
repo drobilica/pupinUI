@@ -41,11 +41,6 @@ gauge every ten minutes while the power engine is reachable.
 Settings talks to pupinOS's engines for the battery, display, Wi-Fi, Bluetooth and sound;
 Updates uses apt.
 
-## Later
-
-- **App installer** (v1.1): install, update and remove apps from the pupinOS apt
-  repository and M5's CardputerZero Hub (labelled third-party), built for speed.
-
 ## Home
 
 Two layouts, picked in *Settings → Display → Home layout*:
