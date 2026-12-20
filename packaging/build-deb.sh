@@ -17,6 +17,7 @@ install -d "$root/DEBIAN" "$root/usr/bin" "$root/usr/lib/pupinui" "$root/usr/lib
 install -m 755 "target/$target/release/pupinui" "$root/usr/bin/"
 install -m 755 packaging/run packaging/console "$root/usr/lib/pupinui/"
 install -m 644 packaging/pupinui.service packaging/pupinui-console.service "$root/usr/lib/systemd/system/"
+install -Dm755 packaging/pupinui-generator "$root/usr/lib/systemd/system-generators/pupinui-generator"
 for s in preinst postinst prerm postrm; do install -m 755 "packaging/debian/$s" "$root/DEBIAN/"; done
 {
   echo "pupinUI, the pupinOS home screen: https://github.com/drobilica/pupinUI"

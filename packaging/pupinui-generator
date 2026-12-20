@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+[ ! -e /var/lib/pupinos/firstboot-done ] || exit 0
+mkdir -p "$1/pupinui.service.d"
+printf '[Unit]\nAfter=pupinos-firstboot.service\n' > "$1/pupinui.service.d/firstboot.conf"

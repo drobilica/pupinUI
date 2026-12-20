@@ -254,6 +254,7 @@ pub struct App {
     /// The home screen should end, so that systemd starts the newly installed version.
     pub restart: bool,
     adb_status: adb::Status,
+    initial_adb: Option<std::sync::mpsc::Receiver<std::io::Result<adb::Status>>>,
     computers: Vec<adb::Computer>,
     prompts: VecDeque<adb::Prompt>,
     prompt_sel: usize,
@@ -401,6 +402,7 @@ impl App {
             blue_target: None,
             restart: false,
             adb_status: adb::Status::default(),
+            initial_adb: None,
             computers: Vec::new(),
             prompts: VecDeque::new(),
             prompt_sel: PROMPT_DENY,
@@ -422,6 +424,16 @@ impl App {
         };
         app.refresh_all(now);
         app
+    }
+
+    pub fn probe_usb_debugging(&mut self, helper: adb::Helper, wake: Wake) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.initial_adb = Some(rx);
+        std::thread::spawn(move || {
+            if tx.send(Adb::status(&helper)).is_ok() {
+                wake();
+            }
+        });
     }
 
     pub fn start_usb_debugging(&mut self) {
@@ -807,6 +819,13 @@ impl App {
 
     /// Answers from background commands.
     fn take_jobs(&mut self, now: Instant) {
+        if let Some(result) = self.initial_adb.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.initial_adb = None;
+            match result {
+                Ok(status) => self.adb_status = status,
+                Err(e) => eprintln!("pupinui: adb status: {e}"),
+            }
+        }
         for r in self.st_jobs.as_mut().map(Worker::take).unwrap_or_default() {
             self.st_reply(r, now);
         }
@@ -871,6 +890,7 @@ impl App {
     }
 
     fn adb_refresh(&mut self, list: bool) {
+        self.initial_adb = None;
         let Some(a) = &self.adb else { return };
         match a.status() {
             Ok(s) => self.adb_status = s,
@@ -4120,6 +4140,17 @@ mod tests {
         fake.0.borrow_mut().on = on;
         fake.0.borrow_mut().usb = "not attached".into();
         (setup_with(tag, &["A"], Some(Box::new(fake.clone()))), fake)
+    }
+
+    #[test]
+    fn explicit_adb_refresh_supersedes_boot_probe() {
+        let (mut t, _) = with_adb("adb-boot", false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        t.app.initial_adb = Some(rx);
+        tx.send(Ok(adb::Status::parse("adbd=active"))).unwrap();
+        t.app.adb_refresh(false);
+        t.app.tick(t.t0);
+        assert!(!t.app.adb_on());
     }
 
     fn pk(key: &str) -> adb::Event {

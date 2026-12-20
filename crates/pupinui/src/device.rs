@@ -140,7 +140,7 @@ fn open_framebuffer() -> io::Result<Framebuffer> {
         match Framebuffer::open() {
             Ok(fb) => return Ok(fb),
             Err(e) if Instant::now() >= until => return Err(e),
-            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
 }
@@ -152,7 +152,7 @@ fn open_keyboard() -> io::Result<Keyboard> {
         match Keyboard::open() {
             Ok(kb) => return Ok(kb),
             Err(e) if Instant::now() >= until => return Err(e),
-            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
 }
@@ -163,6 +163,39 @@ fn boot_splash(canvas: &mut Canvas, fb: &mut Framebuffer) -> io::Result<()> {
     canvas.blit(&logo, (W - logo.w as i32) / 2, (H - logo.h as i32) / 2);
     fb.present(canvas)?;
     Ok(())
+}
+
+// Home can beat systemd's sockets. Connect off the input thread while the engines start.
+fn boot_link<L: Send + 'static, N: Send + 'static>(
+    wake: Option<&crate::jobs::Wake>, name: &str, current: &L,
+    open: fn(Instant) -> (L, Vec<N>), fd: fn(&L) -> Option<RawFd>, apply: fn(&mut App, N, Instant),
+) -> impl FnMut(&mut L, &mut App, Instant) + use<L, N> {
+    let mut pending = wake.filter(|_| fd(current).is_none()).map(|wake| {
+        let wake = wake.clone();
+        let path = pupin_engine::socket_path(name);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(3);
+            while !path.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if tx.send(open(Instant::now())).is_ok() {
+                wake();
+            }
+        });
+        rx
+    });
+    move |current, app, now| {
+        if let Some((link, news)) = pending.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            pending = None;
+            if fd(current).is_none() && fd(&link).is_some() {
+                *current = link;
+                for n in news {
+                    apply(app, n, now);
+                }
+            }
+        }
+    }
 }
 
 pub fn run() -> io::Result<()> {
@@ -207,6 +240,7 @@ pub fn run() -> io::Result<()> {
         }
     });
     let now = Instant::now();
+    let adb = (!virtual_device).then(adb::Helper::find).flatten();
     let mut app = App::new(
         Config {
             settings,
@@ -214,7 +248,7 @@ pub fn run() -> io::Result<()> {
             sources: registry::sources(),
             dirs: dirs.clone(),
             probe: Box::new(RealProbe),
-            adb: (!virtual_device).then(|| adb::Helper::find().map(|h| Box::new(h) as Box<dyn adb::Adb>)).flatten(),
+            adb: adb.clone().map(|h| Box::new(h) as Box<dyn adb::Adb>),
             megalink: (!virtual_device).then(|| crate::megalink::find().map(|h| Box::new(h) as Box<dyn crate::megalink::Megalink>)).flatten(),
             ssh: (!virtual_device).then(crate::ssh::find).flatten(),
             updates: (!virtual_device).then(|| crate::updates::find().map(|h| Box::new(h) as Box<dyn crate::updates::Updates>)).flatten(),
@@ -231,10 +265,17 @@ pub fn run() -> io::Result<()> {
         fb.present(&canvas)?;
         eprintln!("pupinui: first Home frame presented");
     }
-    app.start_usb_debugging();
+    if let Some(helper) = adb {
+        if wake_fd >= 0 {
+            app.probe_usb_debugging(helper, wake.clone());
+        } else {
+            app.start_usb_debugging();
+        }
+    }
     let timer = Timer::new()?;
     let mut bridge = None;
     if bridge_on && wake_fd >= 0 {
+        let wake = wake.clone();
         match pupin_gfx::bridge::token(&cfg).and_then(|t| pupin_gfx::bridge::Server::start(("127.0.0.1", crate::BRIDGE_PORT), crate::BRIDGE_MAGIC, t, move || wake())) {
             Ok(s) => bridge = Some(s),
             Err(e) => eprintln!("pupinui: bridge: {e}"),
@@ -266,6 +307,12 @@ pub fn run() -> io::Result<()> {
     for n in news {
         app.sound_news(n, now);
     }
+    let early = (show_splash && wake_fd >= 0).then_some(&wake);
+    let mut boot_power = boot_link(early, pupin_engine::api::power::NAME, &power, PowerLink::open, PowerLink::fd, App::power_news);
+    let mut boot_display = boot_link(early, pupin_engine::api::display::NAME, &display, DisplayLink::open, DisplayLink::fd, App::display_news);
+    let mut boot_wifi = boot_link(early, pupin_engine::api::wifi::NAME, &wifi, WifiLink::open, WifiLink::fd, App::wifi_news);
+    let mut boot_bt = boot_link(early, pupin_engine::api::bluetooth::NAME, &bt, BtLink::open, BtLink::fd, App::bt_news);
+    let mut boot_sound = boot_link(early, pupin_engine::api::sound::NAME, &sound, SoundLink::open, SoundLink::fd, App::sound_news);
     let mut lit = app.light;
     let mut link = (!virtual_device).then(|| adb::Link::new(adb::Link::socket_path()));
     let mut control = Control::bind().map_err(|e| eprintln!("pupinui: control socket: {e}")).ok();
@@ -278,6 +325,11 @@ pub fn run() -> io::Result<()> {
     let mut last_state: Option<State> = None;
     let result = loop {
         let now = Instant::now();
+        boot_power(&mut power, &mut app, now);
+        boot_display(&mut display, &mut app, now);
+        boot_wifi(&mut wifi, &mut app, now);
+        boot_bt(&mut bt, &mut app, now);
+        boot_sound(&mut sound, &mut app, now);
         app.tick(now);
         if let Some(dialog) = pairing.as_mut() {
             pairing_dirty |= dialog.tick(now);

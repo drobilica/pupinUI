@@ -301,7 +301,9 @@ repository picks it up within the hour. Same-version pushes do not replace publi
 The package installs:
 
 - `pupinui.service`: starts the home screen at boot as the first user (uid 1000), needing
-  only the screen and keyboard, no login session. Status and message folders are under
+  only the screen and keyboard, no login session. The systemd generator orders it after
+  first-boot setup until the completion marker exists. USB status and retries for engine
+  sockets that appear after Home run in the background. Status and message folders are under
   `/run/pupinui` (`$PUPINUI_RUNTIME`); `/run/pupinui/ready` appears once the first frame is
   on the screen.
 - A fallback: after three failures in a row, each within a minute, the version from before

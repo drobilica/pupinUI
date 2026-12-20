@@ -75,6 +75,7 @@ pub trait Adb {
     fn revoke(&self, fingerprint: &str) -> io::Result<()>;
 }
 
+#[derive(Clone)]
 pub struct Helper {
     argv: Vec<OsString>,
 }

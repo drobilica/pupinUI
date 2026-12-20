@@ -1,7 +1,7 @@
 [Unit]
 Description=pupinUI home screen
 DefaultDependencies=no
-After=systemd-remount-fs.service pupinos-firstboot.service systemd-udev-trigger.service adbd.socket
+After=systemd-remount-fs.service systemd-udev-trigger.service adbd.socket
 Conflicts=shutdown.target
 Before=shutdown.target
 OnFailure=pupinui-console.service
