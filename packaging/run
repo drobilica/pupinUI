@@ -4,7 +4,7 @@ prev=/usr/lib/pupinui/pupinui.previous
 good=/var/lib/pupinui/good
 ready=${PUPINUI_RUNTIME:-/run/pupinui}/ready
 ident() { stat -Lc %d.%i.%s.%Y "$1" 2>/dev/null; }
-uptime() { cut -d. -f1 /proc/uptime; }
+uptime() { IFS=. read -r seconds rest < /proc/uptime; echo "$seconds"; }
 mark_good() {
     sleep 60
     [ -e "$ready" ] || return

@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
-[ ! -e /var/lib/pupinos/firstboot-done ] || exit 0
+if [ -e /var/lib/pupinos/firstboot-done ] && [ -d /var/lib/pupinui ]; then
+    exit 0
+fi
 mkdir -p "$1/pupinui.service.d"
-printf '[Unit]\nAfter=pupinos-firstboot.service\n' > "$1/pupinui.service.d/firstboot.conf"
+printf '[Unit]\nAfter=pupinos-firstboot.service systemd-remount-fs.service systemd-udev-trigger.service\n[Service]\nStateDirectory=pupinui\n' > "$1/pupinui.service.d/firstboot.conf"

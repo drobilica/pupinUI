@@ -302,7 +302,10 @@ The package installs:
 
 - `pupinui.service`: starts the home screen at boot as the first user (uid 1000), needing
   only the screen and keyboard, no login session. The systemd generator orders it after
-  first-boot setup until the completion marker exists. USB status and retries for engine
+  first-boot setup until the completion marker and state directory exist.
+  A reset by the early panel helper is consumed once. Restarts reset the panel again.
+  Boot messages include uptime since the kernel started because journald may start later.
+  USB status and retries for engine
   sockets that appear after Home run in the background. Status and message folders are under
   `/run/pupinui` (`$PUPINUI_RUNTIME`); `/run/pupinui/ready` appears once the first frame is
   on the screen.

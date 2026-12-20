@@ -1,7 +1,7 @@
 [Unit]
 Description=pupinUI home screen
 DefaultDependencies=no
-After=systemd-remount-fs.service systemd-udev-trigger.service adbd.socket
+After=adbd.socket
 Conflicts=shutdown.target
 Before=shutdown.target
 OnFailure=pupinui-console.service
@@ -16,7 +16,7 @@ RestartSec=1
 RuntimeDirectory=pupinui
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=restart
-StateDirectory=pupinui
+Environment=STATE_DIRECTORY=/var/lib/pupinui
 Environment=PUPINUI_RUNTIME=/run/pupinui XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
 
 [Install]

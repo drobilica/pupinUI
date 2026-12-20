@@ -157,6 +157,11 @@ fn open_keyboard() -> io::Result<Keyboard> {
     }
 }
 
+fn boot_time() -> String {
+    std::fs::read_to_string("/proc/uptime").ok()
+        .and_then(|s| s.split_whitespace().next().map(str::to_owned)).unwrap_or_default()
+}
+
 fn boot_splash(canvas: &mut Canvas, fb: &mut Framebuffer) -> io::Result<()> {
     let logo = Image::decode(&include_bytes!("../assets/boot-logo.png")[..])?;
     canvas.clear(Rgb(8, 8, 16));
@@ -206,13 +211,14 @@ pub fn run() -> io::Result<()> {
     let mut marked_ready = false;
     let sigfd = signal_fd()?;
     let mut fb = open_framebuffer()?;
-    if let Err(e) = fb.reset_panel() {
+    let pre_reset = show_splash && std::fs::remove_file(status::runtime_dir().join("panel-reset")).is_ok();
+    if !pre_reset && let Err(e) = fb.reset_panel() {
         eprintln!("pupinui: panel reset: {e}");
     }
     let mut canvas = Canvas::new();
     if show_splash {
         match boot_splash(&mut canvas, &mut fb) {
-            Ok(()) => eprintln!("pupinui: boot logo presented"),
+            Ok(()) => eprintln!("pupinui: boot logo presented at {}s", boot_time()),
             Err(e) => eprintln!("pupinui: boot logo: {e}"),
         }
     }
@@ -263,7 +269,7 @@ pub fn run() -> io::Result<()> {
     if show_splash {
         app.draw(&mut canvas);
         fb.present(&canvas)?;
-        eprintln!("pupinui: first Home frame presented");
+        eprintln!("pupinui: first Home frame presented at {}s", boot_time());
     }
     if let Some(helper) = adb {
         if wake_fd >= 0 {
@@ -401,7 +407,7 @@ pub fn run() -> io::Result<()> {
                 let _ = pupin_gfx::screen_privacy::clear_after_present();
                 marked_ready = std::fs::write(&ready, b"").is_ok();
                 if marked_ready && show_splash {
-                    eprintln!("pupinui: Home ready for input");
+                    eprintln!("pupinui: Home ready for input at {}s", boot_time());
                 }
             }
         }
