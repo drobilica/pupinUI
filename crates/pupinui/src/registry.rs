@@ -140,8 +140,12 @@ pub fn command(app: &App, dirs: Option<&crate::status::Dirs>) -> std::process::C
 /// The child gets `fd` (one end of a screen text pair), named in `$PUPINUI_TEXT_FD` with our
 /// pid, so only that child takes it.
 pub fn hand_text_fd(c: &mut std::process::Command, fd: std::os::fd::RawFd) {
-    use std::os::unix::process::CommandExt;
     c.env(pupin_gfx::screen_text::ENV, pupin_gfx::screen_text::env_value(fd));
+    inherit_fd(c, fd);
+}
+
+pub fn inherit_fd(c: &mut std::process::Command, fd: std::os::fd::RawFd) {
+    use std::os::unix::process::CommandExt;
     // SAFETY: only fcntl, async-signal-safe, between fork and exec.
     unsafe {
         c.pre_exec(move || {

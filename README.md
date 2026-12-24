@@ -88,7 +88,7 @@ bar, with `TERM=linux`. Every key goes to the shell, numbers, Esc and F X Z C in
 Tab is a short press; Ctrl and Alt combinations work. Shift+↑ ↓ scroll back through the
 last 500 lines; any other key returns to the bottom.
 
-**Esc twice** within 0.4 s at the prompt closes the shell and goes back to Home (while a program runs, Esc goes to it); the next open starts a
+**Esc** at the prompt closes the shell and goes back to Home (while a program runs, Esc goes to it); the next open starts a
 clean one. **Enter** on the Fn+H key list goes Home and keeps the shell running. `exit` ends it.
 
 The emulator covers what the Linux console's terminfo uses: cursor movement, erase, scroll
@@ -228,7 +228,10 @@ X-Pupin-Status=weather
 Entries in `/usr/share/APPLaunch/applications/` are shown too, read-only.
 
 When the user opens an app, pupinUI stops drawing, releases the keyboard and waits. When
-the app exits it takes the keyboard back, resets the panel and redraws. **Esc twice** within
+the app exits it takes the keyboard back, resets the panel and redraws. The five tool apps use **Esc** to go back one level or quit at the root.
+They report activity over a private launcher socket. The launcher controls the idle timer.
+A dim or dark screen pauses app frames. Held Tab during Scan & save returns to the lock
+screen with the radio still running. For older apps without this support, **Esc twice** within
 0.4 s asks the app to quit (SIGTERM, then SIGKILL after a few seconds); the app still sees
 both Escs. An app that grabs the keyboard hides its keys from pupinUI, so this does not work there. One app runs at a
 time, in its own process group, with stdin from `/dev/null`. If it crashes or exits with
@@ -248,7 +251,18 @@ the app in its environment:
 | `$XDG_RUNTIME_DIR/pupinui/status/<id>` | `PUPINUI_STATUS_DIR` | the tile's status line |
 | `$XDG_RUNTIME_DIR/pupinui/toast/<id>` | `PUPINUI_TOAST_DIR` | a short message at the top |
 
-Only the first line is used, up to 40 characters, from a regular file (symlinks are
+The first line sets the tile or toast. A status file can opt into a public lock-screen card
+with a second line starting with `lock:` and an optional third line of detail. For example,
+
+```text
+RX · Scanning
+lock:Scan & save · Scanning
+2 remotes found
+```
+
+Only include public information. Clear or remove the status file when the activity ends.
+Cards rotate by app ID on the minute and refresh on wake. The clock uses 32×64 cells.
+Each line is limited to 40 characters, from a regular file (symlinks are
 ignored). Write to a temporary name and rename it into place. The folders must belong to
 the user with mode 700, or pupinUI does without them. `PUPINUI_APP_ID` holds the app's `<id>`. Files are read when they change, only
 while the screen is on. Status lines changed while it is off show up when it wakes;

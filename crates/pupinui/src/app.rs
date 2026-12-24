@@ -195,6 +195,10 @@ pub struct App {
     prefix: String,
     moving: Option<Vec<String>>,
     lines: HashMap<String, String>,
+    notices: std::collections::BTreeMap<String, status::Notice>,
+    legacy_scan: bool,
+    quiet_refresh: bool,
+    drew_prompt: bool,
     dirs: Option<Dirs>,
     toast: Option<(String, bool, Instant)>,
     pub light: Light,
@@ -356,6 +360,10 @@ impl App {
             prefix: String::new(),
             moving: None,
             lines: HashMap::new(),
+            notices: Default::default(),
+            legacy_scan: false,
+            quiet_refresh: true,
+            drew_prompt: false,
             dirs: cfg.dirs,
             toast: None,
             light: Light::On,
@@ -1147,13 +1155,16 @@ impl App {
     pub fn refresh_all(&mut self, now: Instant) {
         self.rescan();
         self.lines.clear();
+        self.notices.clear();
+        self.legacy_scan = false;
         if let Some(d) = &self.dirs {
             for e in std::fs::read_dir(&d.status).into_iter().flatten().flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if status::valid_id(&name)
-                    && let Some(l) = status::read_line(&e.path())
-                {
-                    self.lines.insert(name, l);
+                if status::valid_id(&name) {
+                    let (tile, notice) = status::read_status(&e.path());
+                    let notice = Self::activity(&name, tile.as_deref(), notice, &mut self.legacy_scan);
+                    if let Some(l) = tile { self.lines.insert(name.clone(), l); }
+                    if let Some(n) = notice { self.notices.insert(name, n); }
                 }
             }
             for e in std::fs::read_dir(&d.toast).into_iter().flatten().flatten() {
@@ -1199,6 +1210,7 @@ impl App {
 
     fn minute(&mut self, now: Instant) {
         let t = clock::now();
+        self.quiet_refresh = true;
         self.clock = clock::hhmm(&t);
         self.minute_at = now + Duration::from_secs(clock::to_next_minute(&t));
         self.battery_alarms(now);
@@ -1336,7 +1348,7 @@ impl App {
         let Some((low, empty)) = self.power_state.as_ref().map(|s| (s.low, s.empty)) else { return };
         if !low {
             self.low_warned = false;
-        } else if !self.low_warned && self.light != Light::Off && !self.in_app {
+        } else if !self.low_warned && self.light == Light::On && !self.in_app && !self.stack.contains(&Screen::Locked) {
             self.low_warned = true;
             let pct = self.battery().map_or(0, |b| b.pct);
             self.toast(text::battery_low(pct), true, now);
@@ -1356,6 +1368,7 @@ impl App {
 
     fn cancel_countdown(&mut self) {
         if self.counting() {
+            self.quiet_refresh = true;
             self.stack.retain(|s| !matches!(s, Screen::Countdown { .. }));
             self.dirty = true;
         }
@@ -1414,7 +1427,9 @@ impl App {
 
     fn set_light(&mut self, l: Light, now: Instant) {
         if self.light != l {
+            self.quiet_refresh |= l == Light::On;
             self.light = l;
+            if l == Light::On && !self.counting() && !self.stopping() { self.battery_alarms(now); }
             self.light_since = now;
             self.dirty = true;
         }
@@ -1453,12 +1468,32 @@ impl App {
         self.dirty = true;
     }
 
+    fn activity(id: &str, tile: Option<&str>, notice: Option<status::Notice>, legacy: &mut bool) -> Option<status::Notice> {
+        if id == "subghz" {
+            *legacy = notice.is_none() && tile == Some("RX · Scanning");
+            if *legacy {
+                return Some(("Scan & save · Scanning".into(), "Sub-GHz".into()));
+            }
+        }
+        notice
+    }
+
     /// A change the inotify watcher saw.
     pub fn on_change(&mut self, change: Change, now: Instant) {
         match change {
             Change::Apps => self.rescan(),
             Change::Status(id) => {
-                let line = self.dirs.as_ref().and_then(|d| status::read_line(&d.status.join(&id)));
+                let (line, notice) = self.dirs.as_ref().map(|d| status::read_status(&d.status.join(&id))).unwrap_or_default();
+                let notice = Self::activity(&id, line.as_deref(), notice, &mut self.legacy_scan);
+                let changed = self.notices.contains_key(&id) != notice.is_some();
+                match notice {
+                    Some(n) => self.notices.insert(id.clone(), n),
+                    None => self.notices.remove(&id),
+                };
+                if changed && self.locked() && self.light == Light::On {
+                    self.quiet_refresh = true;
+                    self.dirty = true;
+                }
                 let old = match line {
                     Some(l) => self.lines.insert(id.clone(), l),
                     None => self.lines.remove(&id),
@@ -1471,10 +1506,31 @@ impl App {
                 let Some(path) = self.dirs.as_ref().map(|d| d.toast.join(&id)) else { return };
                 let msg = status::read_line(&path);
                 let _ = std::fs::remove_file(&path);
-                if let Some(msg) = msg.filter(|_| self.light != Light::Off) {
+                if let Some(msg) = msg.filter(|_| self.light == Light::On && !self.locked()) {
                     let name = self.apps.iter().find(|a| a.status_id == id || a.id == id).map_or(id.clone(), |a| a.name.clone());
                     self.toast(format!("{name}: {msg}"), false, now);
                 }
+            }
+        }
+    }
+
+    pub fn idle_deadline(&self) -> Option<Instant> {
+        match self.light {
+            Light::On if !self.mirror && self.display.screen_off > 0 && !self.counting() && !self.bluetooth_prompt_visible() && self.top() != Screen::SelfTest =>
+                Some(self.last_activity + Duration::from_secs(u64::from(self.display.screen_off))),
+            Light::Dim => Some(self.light_since + OFF_AFTER_DIM),
+            _ => None,
+        }
+    }
+
+    pub fn idle_tick(&mut self, now: Instant) {
+        if self.idle_deadline().is_some_and(|t| now >= t) {
+            if self.light == Light::On {
+                self.set_light(Light::Dim, now);
+                self.save_settings();
+            } else {
+                self.set_light(Light::Off, now);
+                self.toast = None;
             }
         }
     }
@@ -1496,19 +1552,8 @@ impl App {
         if self.light != Light::Off && self.upd_page_open() && self.upd.busy() {
             d.push(self.upd_poll.unwrap_or(now));
         }
-        match self.light {
-            Light::On => {
-                if !self.mirror && self.display.screen_off > 0 && !self.counting() && !self.bluetooth_prompt_visible() && self.top() != Screen::SelfTest {
-                    d.push(self.last_activity + Duration::from_secs(u64::from(self.display.screen_off)));
-                }
-                d.push(self.minute_at);
-            }
-            Light::Dim => {
-                d.push(self.light_since + OFF_AFTER_DIM);
-                d.push(self.minute_at);
-            }
-            Light::Off => {}
-        }
+        d.extend(self.idle_deadline());
+        if self.light != Light::Off { d.push(self.minute_at); }
         d.into_iter().min()
     }
 
@@ -1536,17 +1581,7 @@ impl App {
         {
             self.power_failed(&text::POWER_NO_ANSWER, now);
         }
-        match self.light {
-            Light::On if !self.mirror && self.display.screen_off > 0 && !self.counting() && !self.bluetooth_prompt_visible() && self.top() != Screen::SelfTest && now >= self.last_activity + Duration::from_secs(u64::from(self.display.screen_off)) => {
-                self.set_light(Light::Dim, now);
-                self.save_settings();
-            }
-            Light::Dim if now >= self.light_since + OFF_AFTER_DIM => {
-                self.set_light(Light::Off, now);
-                self.toast = None;
-            }
-            _ => {}
-        }
+        self.idle_tick(now);
         if self.light != Light::Off && now >= self.minute_at {
             self.minute(now);
         }
@@ -1616,7 +1651,16 @@ impl App {
     }
 
     pub fn needs_draw(&mut self) -> bool {
-        std::mem::take(&mut self.dirty)
+        let dirty = std::mem::take(&mut self.dirty);
+        let refresh = std::mem::take(&mut self.quiet_refresh);
+        if refresh && self.legacy_scan && self.locked() && self.light != Light::Off
+            && let Some((_, detail)) = self.notices.get_mut("subghz")
+        {
+            *detail = status::legacy_scan_detail().unwrap_or_else(|| "Sub-GHz".into());
+        }
+        let prompt = self.prompt().is_some();
+        let previous = std::mem::replace(&mut self.drew_prompt, prompt);
+        dirty && (refresh || (self.light == Light::On && !self.locked()) || prompt || previous || self.counting() || self.stopping())
     }
 
     /// A key press. While the screen is dim or off it only wakes the screen.
@@ -1675,6 +1719,7 @@ impl App {
             Key::Lock => {
                 if self.top() == Screen::Locked {
                     self.pop();
+                    self.battery_alarms(now);
                 } else {
                     self.lock();
                 }
@@ -1695,7 +1740,7 @@ impl App {
             return self.prompt_key(k, now);
         }
         if self.top() == Screen::Terminal {
-            return self.term_key(k, now);
+            return self.term_key(k);
         }
         if self.bluetooth_prompt_visible() && k == Key::Help {
             return;
@@ -2136,12 +2181,20 @@ impl App {
         keys
     }
 
-    fn status(&self) -> Status<'_> {
-        Status { clock: Some(&self.clock), wifi: matches!(self.wifi, Wifi::Connected(_)), bt: matches!(self.bt, Bt::Connected(_)), page: None }
+    fn status_clock(&self) -> std::borrow::Cow<'_, str> {
+        if self.lines.get("subghz").is_some_and(|s| s.starts_with("RX ")) {
+            format!("RX  {}", self.clock).into()
+        } else {
+            self.clock.as_str().into()
+        }
+    }
+
+    fn status<'a>(&self, clock: &'a str) -> Status<'a> {
+        Status { clock: Some(clock), wifi: matches!(self.wifi, Wifi::Connected(_)), bt: matches!(self.bt, Bt::Connected(_)), page: None }
     }
 
     fn bar(&self, c: &mut Canvas, crumbs: &[&str]) {
-        ui::status_bar(c, self.theme(), crumbs, &self.status());
+        ui::status_bar(c, self.theme(), crumbs, &self.status(&self.status_clock()));
     }
 
     pub fn draw(&self, c: &mut Canvas) {
@@ -2171,7 +2224,7 @@ impl App {
                 ui::softkey_bar(c, th, &softs);
             }
         }
-        if let Some((msg, error, _)) = &self.toast {
+        if !self.locked() && let Some((msg, error, _)) = &self.toast {
             ui::toast(c, th, msg, *error);
         }
     }
@@ -2246,7 +2299,7 @@ impl App {
         } else {
             vec![text::PRODUCT]
         };
-        ui::status_bar(c, th, &crumbs, &Status { page: Some(page), ..self.status() });
+        ui::status_bar(c, th, &crumbs, &Status { page: Some(page), ..self.status(&self.status_clock()) });
         let f = &fonts().s;
         c.fill(PAD, 0, f.width(text::PRODUCT), CELL_H, th.bar);
         f.draw(c, PAD, 0, text::PRODUCT, th.accent);
@@ -2711,11 +2764,38 @@ impl App {
     fn draw_locked(&self, c: &mut Canvas, th: &Theme) {
         c.clear(th.bg);
         let big = &fonts().l;
-        big.draw(c, (W - big.width(&self.clock)) / 2, 36, &self.clock, th.hero);
-        let date = clock::date(&clock::now(), &clock::time_locale());
-        ui::center_line(c, 80, &date, th.text);
+        let mut source = Canvas::new();
+        source.clear(th.bg);
+        big.draw(&mut source, 0, 0, &self.clock, th.hero);
+        let width = big.width(&self.clock);
+        let left = W / 2 - width;
+        let top = if self.notices.is_empty() { 20 } else { 0 };
+        c.note_text(left, top, width * 2, big.ch * 2, &self.clock);
+        for y in 0..big.ch {
+            for x in 0..width {
+                if source.px[(y * W + x) as usize] == th.hero.to565() {
+                    c.fill(left + x * 2, top + y * 2, 2, 2, th.hero);
+                }
+            }
+        }
+        let local = clock::now();
+        let mut date = clock::date(&local, &clock::time_locale());
         if let Some(b) = self.battery() {
-            ui::center_line(c, 80 + CELL_H, &format!("{}%", b.pct), th.dim);
+            date.push_str(&format!("  ·  {}%", b.pct));
+        }
+        ui::center_line(c, top + 65, &ui::fit_chars(&date, 39), th.text);
+        if !self.notices.is_empty() {
+            let active = Rgb(72, 235, 126);
+            c.round_fill(8, 87, W - 16, 53, 8, th.panel);
+            c.round_fill(15, 97, 4, 33, 2, active);
+            let f = &fonts().s;
+            let index = ((local.hour * 60 + local.min) as usize) % self.notices.len();
+            if let Some((title, detail)) = self.notices.values().nth(index) {
+                let page = if self.notices.len() > 1 { format!("{}/{}", index + 1, self.notices.len()) } else { String::new() };
+                f.draw(c, 28, 95, &ui::fit_chars(title, 34usize.saturating_sub(page.len())), active);
+                f.draw(c, W - 16 - f.width(&page), 95, &page, th.dim);
+                f.draw(c, 28, 115, &ui::fit_chars(detail, 34), active);
+            }
         }
         ui::center_line(c, 146, text::UNLOCK_HINT, th.dim);
     }
@@ -2728,15 +2808,19 @@ impl App {
         if n >= UNLOCK_TAPS {
             self.taps = None;
             self.pop();
+            self.battery_alarms(now);
         } else {
             let since = if n == 1 { now } else { self.taps.map_or(now, |t| t.2) };
             self.taps = Some((k, n, since));
         }
     }
 
-    fn lock(&mut self) {
+    pub fn lock(&mut self) {
         self.taps = None;
         self.help = false;
+        self.toast = None;
+        self.quiet_refresh = true;
+        self.dirty = true;
         self.stack.push(Screen::Locked);
     }
 
@@ -3105,8 +3189,22 @@ mod tests {
         power(&mut t, 14, true, false, t0);
         assert!(!low_toast(&t));
         t.app.key(Key::Right, t0);
-        t.app.tick(t0 + Duration::from_secs(61));
-        assert!(low_toast(&t), "shown with the next minute once the screen is on");
+        assert!(low_toast(&t), "shown on wake");
+    }
+
+    #[test]
+    fn cancelled_countdown_restores_lock_and_warning_waits_for_unlock() {
+        let mut t = setup("locked-power", &[]);
+        let now = t.t0;
+        t.app.key(Key::Lock, now);
+        t.app.needs_draw();
+        power(&mut t, 2, true, true, now);
+        assert!(t.app.counting() && t.app.needs_draw());
+        power(&mut t, 8, true, false, now);
+        assert!(t.app.locked() && t.app.needs_draw());
+        assert!(!low_toast(&t));
+        t.app.key(Key::Lock, now);
+        assert!(low_toast(&t));
     }
 
     #[test]
@@ -3292,8 +3390,65 @@ mod tests {
     }
 
     #[test]
+    fn older_radio_advertises_only_its_public_scan_tile() {
+        let mut t = setup("legacy-notice", &[]);
+        let file = t.app.dirs.as_ref().unwrap().status.join("subghz");
+        std::fs::write(&file, "RX · Scanning").unwrap();
+        t.app.refresh_all(t.t0);
+        t.app.lock();
+        assert!(t.app.legacy_scan);
+        assert!(screen_text(&t.app).contains("Scan & save · Scanning"));
+        std::fs::write(&file, "RX · Scanning\nlock:Native\n3 remotes found").unwrap();
+        t.app.on_change(Change::Status("subghz".into()), t.t0);
+        assert!(!t.app.legacy_scan);
+        assert!(screen_text(&t.app).contains("3 remotes found"));
+        std::fs::remove_file(&file).unwrap();
+        t.app.on_change(Change::Status("subghz".into()), t.t0);
+        assert!(t.app.notices.is_empty());
+    }
+
+    #[test]
+    fn lock_panel_only_shows_public_notices_and_refreshes_on_the_minute() {
+        let mut t = setup("lock-notices", &["Radio"]);
+        let a = &mut t.app;
+        a.display.screen_off = 0;
+        let file = a.dirs.as_ref().unwrap().status.join("radio");
+        let update = |a: &mut App, contents: &str| {
+            std::fs::write(&file, contents).unwrap();
+            a.on_change(Change::Status("radio".into()), t.t0);
+        };
+        update(a, "private tile\nprivate detail");
+        a.key(Key::Lock, t.t0);
+        assert!(a.needs_draw());
+        assert!(!screen_text(a).contains("private"));
+        update(a, "RX\nlock:Scan & save · Scanning\n1 remote found");
+        assert!(a.needs_draw());
+        assert!(screen_text(a).contains("1 remote found"));
+        update(a, "RX\nlock:Scan & save · Scanning\n2 remotes found");
+        a.dirty = true;
+        assert!(!a.needs_draw());
+        a.tick(a.minute_at);
+        assert!(a.needs_draw());
+        assert!(screen_text(a).contains("2 remotes found"));
+        update(a, "");
+        assert!(a.needs_draw());
+        assert!(!screen_text(a).contains("Scanning"));
+        a.set_light(Light::Dim, t.t0);
+        update(a, "tile\nlock:Recorder\nIn progress");
+        assert!(!a.needs_draw());
+        a.key(Key::Enter, t.t0);
+        assert!(a.needs_draw());
+        assert!(screen_text(a).contains("Recorder"));
+        assert!(a.locked());
+    }
+
+    #[test]
     fn status_lines_and_toasts_from_files() {
         let mut t = setup("status", &["Radio"]);
+        t.app.lines.insert("subghz".into(), "RX · Scanning".into());
+        assert!(screen_text(&t.app).contains("RX  "));
+        t.app.lines.remove("subghz");
+        assert!(!t.app.status_clock().starts_with("RX"));
         let dirs = t.app.dirs.clone().unwrap();
         std::fs::write(dirs.status.join("radio"), "FM 101.1\n").unwrap();
         t.app.on_change(Change::Status("radio".into()), t.t0);
@@ -4682,11 +4837,11 @@ mod tests {
         t.app.key(Key::Enter, now);
         assert_eq!(t.app.top(), Screen::Terminal);
         term_wait(&mut t, |a| screen_text(a).contains("ready"));
-        for k in [Key::Char('f'), Key::Char('5'), Key::Char('x'), Key::Esc, Key::Back, Key::Enter] {
+        for k in [Key::Char('f'), Key::Char('5'), Key::Char('x'), Key::Back, Key::Enter] {
             t.app.key(k, now);
         }
         term_wait(&mut t, |a| screen_text(a).contains("got f5"));
-        assert_eq!(t.app.top(), Screen::Terminal, "Esc and digits go to the shell");
+        assert_eq!(t.app.top(), Screen::Terminal, "digits go to the shell");
         t.app.key(Key::Help, now);
         assert!(screen_text(&t.app).contains(text::HELP_TERM_HOME));
         t.app.key(Key::Enter, now);
@@ -4696,11 +4851,7 @@ mod tests {
         assert!(screen_text(&t.app).contains("got f5"), "the same shell");
         let s = Duration::from_secs(1);
         t.app.key(Key::Esc, now + s);
-        t.app.key(Key::Esc, now + s * 2);
-        assert_eq!(t.app.top(), Screen::Terminal, "slow Escs go to the shell");
-        t.app.key(Key::Esc, now + s * 3);
-        t.app.key(Key::Esc, now + s * 3 + DOUBLE_ESC / 2);
-        assert_eq!(t.app.top(), Screen::Home, "a quick double Esc goes Home");
+        assert_eq!(t.app.top(), Screen::Home, "one Esc at the prompt goes Home");
         assert!(!t.app.term.running(), "and closes the shell");
         t.app.key(Key::Enter, now + s * 4);
         assert_eq!(t.app.top(), Screen::Terminal);

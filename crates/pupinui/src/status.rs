@@ -63,6 +63,36 @@ fn private_dir(d: &Path) -> std::io::Result<()> {
 
 /// The first line of a status or toast file: printable, at most [`LINE_MAX`] characters.
 pub fn read_line(path: &Path) -> Option<String> {
+    read_status(path).0
+}
+
+pub type Notice = (String, String);
+
+pub fn read_status(path: &Path) -> (Option<String>, Option<Notice>) {
+    read_file(path).map_or((None, None), |text| parse_status(&text))
+}
+
+pub fn legacy_scan_detail() -> Option<String> {
+    use prost::Message;
+    use pupin_engine::api::subghz as radio;
+    let mut client = pupin_engine::Client::connect(radio::NAME).ok()?;
+    let get = radio::call(radio::Op::Get(radio::Get {}));
+    let bytes = client.call(radio::NAME, get, false, std::time::Duration::from_millis(150)).ok()?;
+    let state = radio::Reply::decode(bytes.as_slice()).ok()?.state?;
+    (state.job() == radio::Job::Scanning).then(|| scan_count(&state.heard))
+}
+
+fn scan_count(heard: &[pupin_engine::api::subghz::Heard]) -> String {
+    let unique: std::collections::HashSet<_> = heard.iter().filter(|h| h.proto != "RAW")
+        .map(|h| if h.remote.is_empty() { (h.proto.as_str(), h.key.as_str()) } else { ("", h.remote.as_str()) })
+        .collect();
+    let n = unique.len();
+    let noun = if n == 1 { "remote" } else { "remotes" };
+    let prefix = if heard.len() >= pupin_engine::api::subghz::HEARD_MAX { "At least " } else { "" };
+    format!("{prefix}{n} {noun} found")
+}
+
+fn read_file(path: &Path) -> Option<String> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -70,10 +100,16 @@ pub fn read_line(path: &Path) -> Option<String> {
     }
     let mut buf = Vec::new();
     f.take(512).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let line: String = text.lines().next()?.chars().filter(|c| !c.is_control()).take(LINE_MAX).collect();
-    let line = line.trim();
-    (!line.is_empty()).then(|| line.to_string())
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn parse_status(text: &str) -> (Option<String>, Option<Notice>) {
+    let clean = |line: &str| line.chars().filter(|c| !c.is_control()).take(LINE_MAX).collect::<String>().trim().to_string();
+    let mut lines = text.lines();
+    let tile = lines.next().map(clean).filter(|s| !s.is_empty());
+    let notice = lines.next().and_then(|s| s.strip_prefix("lock:")).map(clean)
+        .filter(|s| !s.is_empty()).map(|title| (title, clean(lines.next().unwrap_or(""))));
+    (tile, notice)
 }
 
 /// A file name an app may publish under: no path tricks, no temporary files.
@@ -187,6 +223,14 @@ mod tests {
         let d = std::env::temp_dir().join(format!("pupinui-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn scan_count_groups_buttons_and_ignores_raw() {
+        use pupin_engine::api::subghz::Heard;
+        let button = |key: &str| Heard { proto: "Princeton".into(), remote: "one".into(), key: key.into(), ..Default::default() };
+        let raw = Heard { proto: "RAW".into(), ..Default::default() };
+        assert_eq!(scan_count(&[button("a"), button("b"), raw]), "1 remote found");
     }
 
     #[test]

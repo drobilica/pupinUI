@@ -1,6 +1,6 @@
 //! The Terminal screen: keys go to the shell, except Fn-layer keys and Fn+H.
 
-use super::{App, Screen, DOUBLE_ESC};
+use super::{App, Screen};
 use crate::term::Read;
 use crate::text;
 use pupin_gfx::gfx::{Canvas, H, W};
@@ -53,7 +53,7 @@ impl App {
         [soft(text::TERM_HOME, Key::Enter), soft(text::TERM_CLOSE, Key::Esc)]
     }
 
-    pub(super) fn term_key(&mut self, k: Key, now: Instant) {
+    pub(super) fn term_key(&mut self, k: Key) {
         if self.help {
             self.help = false;
             let k = match k {
@@ -67,13 +67,11 @@ impl App {
         }
         match k {
             Key::Help => self.help = true,
-            Key::Esc if self.term.idle() && self.last_esc.is_some_and(|t| now.duration_since(t) <= DOUBLE_ESC) => {
-                self.last_esc = None;
+            Key::Esc if self.term.idle() => {
                 self.term.stop();
                 self.pop();
             }
             k => {
-                self.last_esc = (k == Key::Esc && self.term.idle()).then_some(now);
                 self.term.key(k);
             }
         }
@@ -82,7 +80,7 @@ impl App {
     pub(super) fn draw_terminal(&self, c: &mut Canvas, th: &Theme) {
         if self.help {
             let mut keys = vec![
-                ("ESC ESC", text::HELP_TERM_CLOSE),
+                ("ESC", text::HELP_TERM_CLOSE),
                 ("ENT here", text::HELP_TERM_HOME),
                 ("Sh+↑↓", text::HELP_TERM_SCROLL),
                 ("Tab", text::HELP_TERM_TAB),

@@ -266,6 +266,9 @@ pub fn run() -> io::Result<()> {
         },
         now,
     );
+    let lock_file = status::runtime_dir().join("locked");
+    let mut saved_lock = lock_file.is_file();
+    if saved_lock { app.lock(); }
     if show_splash {
         app.draw(&mut canvas);
         fb.present(&canvas)?;
@@ -337,6 +340,14 @@ pub fn run() -> io::Result<()> {
         boot_bt(&mut bt, &mut app, now);
         boot_sound(&mut sound, &mut app, now);
         app.tick(now);
+        if !app.counting() && !app.stopping() && saved_lock != app.locked() {
+            saved_lock = app.locked();
+            if saved_lock {
+                let _ = std::fs::write(&lock_file, b"");
+            } else {
+                let _ = std::fs::remove_file(&lock_file);
+            }
+        }
         if let Some(dialog) = pairing.as_mut() {
             pairing_dirty |= dialog.tick(now);
             if app.counting() || app.stopping() || app.light == Light::Off {
@@ -671,7 +682,15 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
     if let Some(fd) = &theirs {
         registry::hand_text_fd(&mut command, fd.as_raw_fd());
     }
+    let panel = std::os::unix::net::UnixDatagram::pair().ok().filter(|(s, _)| s.set_nonblocking(true).is_ok());
+    if let Some((_, child)) = &panel {
+        command.env("PUPINUI_PANEL_FD", child.as_raw_fd().to_string());
+        registry::inherit_fd(&mut command, child.as_raw_fd());
+    }
     let spawned = command.spawn();
+    let panel = panel.map(|(ui, _)| ui);
+    let mut managed = false;
+    let mut sent = None;
     drop(theirs);
     let mut child = match spawned {
         Ok(c) => c,
@@ -683,8 +702,8 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
     let group = child.id() as i32;
     let (mut quit, mut stopping) = (false, false);
     let mut kill_at = None;
-    let mut last_esc: Option<Instant> = None;
     let mut local_esc: Option<Instant> = None;
+    let mut last_esc = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Ok(s),
@@ -696,13 +715,49 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
             signal_group(group, libc::SIGKILL);
             kill_at = None;
         }
-        timer.arm(earliest(kill_at, power.deadline()), now);
-        let mut fds = vec![pfd(Some(sigfd.as_raw_fd())), pfd(Some(timer.0.as_raw_fd())), pfd(power.fd()), pfd(Some(kb.as_raw_fd()))];
+        let mut deadline = earliest(kill_at, power.deadline());
+        if managed {
+            app.idle_tick(now);
+            show_light(display, app, now);
+            if sent != Some(app.light) && let Some(socket) = &panel {
+                let message: &[u8] = if app.light == Light::On { b"on" } else { b"dim" };
+                if socket.send(message).is_ok() {
+                    sent = Some(app.light);
+                    if let Some(c) = control.as_mut() {
+                        c.broadcast(&state_event(app, Some(&entry.id)));
+                    }
+                } else {
+                    deadline = earliest(deadline, Some(now + Duration::from_millis(100)));
+                }
+            }
+            deadline = earliest(deadline, earliest(app.idle_deadline(), display.retry_at()));
+        }
+        timer.arm(deadline, now);
+        let mut fds = vec![pfd(Some(sigfd.as_raw_fd())), pfd(Some(timer.0.as_raw_fd())), pfd(power.fd()), pfd(Some(kb.as_raw_fd())),
+            pfd(panel.as_ref().map(AsRawFd::as_raw_fd)), pfd(if managed { display.fd() } else { None })];
         fds.extend(control.iter().flat_map(|c| c.fds()).map(|f| pfd(Some(f))));
         poll(&mut fds);
         let now = Instant::now();
         let mut stop = false;
-        if fds[4..].iter().any(|f| f.revents != 0)
+        if managed && (fds[5].revents != 0 || display.retry_at().is_some_and(|t| now >= t)) {
+            for news in display.poll(now) { app.display_news(news, now); }
+        }
+        if fds[4].revents != 0 && let Some(socket) = &panel {
+            let mut buf = [0; 16];
+            while let Ok(n) = socket.recv(&mut buf) {
+                match &buf[..n] {
+                    b"ready" => { managed = true; app.wake(now); }
+                    b"key" if managed => app.wake(now),
+                    b"lock" if managed && !app.counting() && !app.stopping() => {
+                        app.lock();
+                        stop = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if fds[6..].iter().any(|f| f.revents != 0)
             && let Some(c) = control.as_mut()
         {
             for (i, env) in c.requests() {
@@ -740,7 +795,7 @@ fn launch(entry: &registry::App, app: &mut App, dirs: Option<&Dirs>, kb: &mut Ke
                     }
                     continue;
                 }
-                stop |= double_esc(&p, &mut last_esc, now);
+                stop |= !managed && double_esc(&p, &mut last_esc, now);
             }
         }
         if fds[2].revents != 0 || power.deadline().is_some_and(|t| now >= t) {
@@ -839,7 +894,10 @@ fn app_request(env: &Envelope, app: &mut App, running: &str, now: Instant) -> (B
             let changed = app.set_mirror(m.on, now);
             (Body::Done(Done {}), changed, false)
         }
-        Some(Body::Wake(_)) => (Body::Done(Done {}), false, false),
+        Some(Body::Wake(_)) => {
+            app.wake(now);
+            (Body::Done(Done {}), true, false)
+        }
         _ => (failure(FailureCode::Unsupported, "not a home screen request"), false, false),
     }
 }
