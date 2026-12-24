@@ -5,7 +5,7 @@ default-members = ["crates/pupinui"]
 
 [workspace.package]
 edition = "2024"
-version = "0.5.1"
+version = "0.5.2"
 
 [profile.release]
 lto = true
