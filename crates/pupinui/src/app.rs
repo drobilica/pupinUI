@@ -87,6 +87,7 @@ enum Page {
     About,
     Developer,
     Computers,
+    DisableUsb,
     Revoke(usize),
     Updates,
     Sound,
@@ -906,7 +907,7 @@ impl App {
     }
 
     fn adb_page_open(&self) -> bool {
-        matches!(self.top(), Screen::Page { page: Page::Developer | Page::Computers | Page::Revoke(_), .. })
+        matches!(self.top(), Screen::Page { page: Page::Developer | Page::DisableUsb | Page::Computers | Page::Revoke(_), .. })
     }
 
     /// News from adbd's framework socket. A computer asking to connect wakes the screen and
@@ -1068,8 +1069,7 @@ impl App {
         self.megalink_refresh();
     }
 
-    fn adb_toggle(&mut self, now: Instant) {
-        let on = !self.adb_on();
+    fn set_usb_debugging(&mut self, on: bool, now: Instant) {
         if let Some(a) = &self.adb
             && let Err(e) = a.set_enabled(on)
         {
@@ -1632,6 +1632,11 @@ impl App {
     /// A held key repeating: acts like the key but does not keep the screen awake, and does
     /// nothing while it is dim or off.
     pub fn key_repeat(&mut self, k: Key, now: Instant) {
+        if matches!(self.top(), Screen::Page { page: Page::Developer | Page::DisableUsb, .. })
+            && matches!(k, Key::Left | Key::Right | Key::Enter | Key::Char(_))
+        {
+            return;
+        }
         if self.bluetooth_prompt_visible()
             && !matches!(k, Key::BrightnessUp | Key::BrightnessDown | Key::VolumeUp | Key::VolumeDown)
             && !(self.bt_typing() && matches!(k, Key::Char(_) | Key::Back))
@@ -1895,6 +1900,17 @@ impl App {
             }
             return;
         }
+        if page == Page::DisableUsb {
+            match k {
+                Key::Char('d') => {
+                    self.set_usb_debugging(false, now);
+                    self.pop();
+                }
+                Key::Esc | Key::Left => self.pop(),
+                _ => {}
+            }
+            return;
+        }
         if let Page::Revoke(i) = page {
             match k {
                 Key::Enter | Key::Right => {
@@ -2005,7 +2021,13 @@ impl App {
                 }
             }
             Page::Ports if matches!(k, Key::Left | Key::Right | Key::Enter) => self.port_toggle(sel.min(PORTS.len() - 1), now),
-            Page::Developer if self.dev_row(sel) == Some(DevRow::Usb) && matches!(k, Key::Left | Key::Right | Key::Enter) => self.adb_toggle(now),
+            Page::Developer if self.dev_row(sel) == Some(DevRow::Usb) && matches!(k, Key::Left | Key::Right | Key::Enter) => {
+                if self.adb_on() {
+                    self.stack.push(Screen::Page { page: Page::DisableUsb, sel: 0 });
+                } else {
+                    self.set_usb_debugging(true, now);
+                }
+            }
             Page::Developer if self.dev_row(sel) == Some(DevRow::Ssh) && matches!(k, Key::Left | Key::Right | Key::Enter) => self.ssh_toggle(now),
             Page::Developer if self.dev_row(sel) == Some(DevRow::Megalink) && matches!(k, Key::Left | Key::Right | Key::Enter) => self.megalink_toggle(now),
             Page::Developer if self.dev_row(sel) == Some(DevRow::Approved) && matches!(k, Key::Enter | Key::Right) => {
@@ -2091,6 +2113,7 @@ impl App {
                 None => vec![BACK],
             },
             Screen::Page { page: Page::Computers, .. } if !self.computers.is_empty() => vec![BACK, danger(text::REVOKE, Key::Enter)],
+            Screen::Page { page: Page::DisableUsb, .. } => vec![BACK],
             Screen::Page { page: Page::Revoke(_), .. } => vec![BACK, danger(text::REVOKE, Key::Enter)],
             Screen::Page { .. } => vec![BACK],
             Screen::Countdown { .. } | Screen::Stopping { .. } | Screen::Locked | Screen::Terminal => vec![],
@@ -2271,7 +2294,7 @@ impl App {
             Page::Updates if self.upd.ui => (text::RESTART.into(), Tone::Live),
             Page::Updates if self.upd.count > 0 => (text::updates_new(self.upd.count), Tone::Live),
             Page::Updates => (String::new(), Tone::Dim),
-            Page::Computers | Page::Revoke(_) => (String::new(), Tone::Dim),
+            Page::DisableUsb | Page::Computers | Page::Revoke(_) => (String::new(), Tone::Dim),
         }
     }
 
@@ -2298,6 +2321,7 @@ impl App {
         let f = &fonts().s;
         let name = self.categories().iter().find(|(_, p)| *p == page).map_or(text::TERMINAL, |(n, _)| n);
         let crumbs: Vec<&str> = match page {
+            Page::DisableUsb => vec![text::SETTINGS, text::DEVELOPER],
             Page::Computers | Page::Revoke(_) => vec![text::SETTINGS, text::DEVELOPER, text::COMPUTERS],
             Page::WifiPassword | Page::WifiForget => vec![text::SETTINGS, text::WIFI],
             Page::BtForget => vec![text::SETTINGS, text::BLUETOOTH],
@@ -2401,6 +2425,9 @@ impl App {
                     .collect();
                 ui::page_list(c, th, &rows, sel);
             }
+            Page::DisableUsb => ui::message(c, th, IN_Y, "Turn off USB debugging?", &[
+                "This disconnects USB sessions.", "", "D   Turn off", "Esc Keep on",
+            ]),
             Page::Revoke(i) => {
                 if let Some(k) = self.computers.get(i) {
                     let title = ui::fit_chars(&text::revoke_title(if k.label.is_empty() { text::UNKNOWN_COMPUTER } else { &k.label }), 38);
@@ -4243,8 +4270,16 @@ mod tests {
         t.app.key(Key::Enter, t0);
         assert!(fake.0.borrow().on && t.app.adb_on());
         assert!(screen_text(&t.app).contains("Connected"));
+        t.app.key_repeat(Key::Right, t0);
+        assert!(screen_text(&t.app).contains("Connected"));
+        assert!(fake.0.borrow().on && t.app.adb_on());
+        t.app.key(Key::Enter, t0);
+        t.app.key(Key::Enter, t0);
+        assert!(fake.0.borrow().on && t.app.adb_on());
+        t.app.key(Key::Esc, t0);
         fake.0.borrow_mut().fail = true;
         t.app.key(Key::Right, t0);
+        t.app.key(Key::Char('d'), t0);
         assert!(t.app.toast.as_ref().is_some_and(|(m, e, _)| *e && m.contains("password")));
         assert!(t.app.adb_on(), "still on after a failed change");
         fake.0.borrow_mut().fail = false;
