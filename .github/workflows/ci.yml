@@ -14,8 +14,8 @@ jobs:
   test:
     runs-on: ubuntu-26.04-arm
     steps:
-      - uses: actions/checkout@v5
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked
@@ -27,18 +27,18 @@ jobs:
   simulator:
     runs-on: ubuntu-26.04-arm
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - id: sdk
         run: |
           sha=$(sed -nE 's|^source = "git[+]https://github.com/drobilica/pupin-sdk[?]tag=v[0-9.]+#([a-f0-9]{40})"$|\1|p' Cargo.lock | sort -u)
           [[ $sha =~ ^[a-f0-9]{40}$ ]]
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           repository: drobilica/pupin-sdk
           ref: ${{ steps.sdk.outputs.sha }}
           path: sdk
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
@@ -54,14 +54,14 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     runs-on: ubuntu-26.04-arm
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: rustup target add aarch64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: musl-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: packaging/build-deb.sh
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: pupinui-deb
           path: dist/*.deb
@@ -80,8 +80,8 @@ jobs:
       group: pupinui-release-${{ needs.deb.outputs.version }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: pupinui-deb
           path: dist
