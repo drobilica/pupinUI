@@ -40,7 +40,7 @@ Version: $ver
 Architecture: arm64
 Maintainer: drobilica <drobilica@users.noreply.github.com>
 Installed-Size: $size
-Depends: perl-base, util-linux, pupinos-system (>= 0.4.0)
+Depends: perl-base, util-linux, ncurses-base, pupinos-system (>= 0.4.0)
 Section: misc
 Priority: optional
 Homepage: https://github.com/drobilica/pupinUI
